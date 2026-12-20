@@ -6,7 +6,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use meros_core::Provenance;
+use meros::Provenance;
 use serde_json::Value;
 
 use crate::model::{
@@ -327,14 +327,7 @@ pub fn scan_repo(repo: &Path) -> AppResult<Expected> {
         package_keys.insert(package.name.clone(), pkg_key.clone());
         for target in &package.targets {
             let target_key = expected.add_entity(&target.kind, &target.name, &target.path)?;
-            expected.add_relation(
-                CONTAINS,
-                &[
-                    ("container", pkg_key.clone()),
-                    ("contained", target_key.clone()),
-                ],
-                Provenance::Observed,
-            )?;
+            expected.add_relation(CONTAINS, &pkg_key, &target_key, Provenance::Observed)?;
             match target.kind.as_str() {
                 "target.test" => {
                     target_index
@@ -369,14 +362,7 @@ pub fn scan_repo(repo: &Path) -> AppResult<Expected> {
             let Some(dependency_key) = package_keys.get(dependency) else {
                 continue;
             };
-            expected.add_relation(
-                DEPENDS_ON,
-                &[
-                    ("dependent", dependent.clone()),
-                    ("dependency", dependency_key.clone()),
-                ],
-                Provenance::Observed,
-            )?;
+            expected.add_relation(DEPENDS_ON, dependent, dependency_key, Provenance::Observed)?;
         }
     }
 
@@ -400,14 +386,7 @@ pub fn scan_repo(repo: &Path) -> AppResult<Expected> {
                 .find(|(prefix, _)| file.starts_with(prefix))
         {
             let module_key = expected.add_entity("module", file, file)?;
-            expected.add_relation(
-                CONTAINS,
-                &[
-                    ("container", package_key.clone()),
-                    ("contained", module_key),
-                ],
-                Provenance::Observed,
-            )?;
+            expected.add_relation(CONTAINS, package_key, &module_key, Provenance::Observed)?;
         }
         if file.starts_with(".agents/") {
             expected.add_entity("agent_file", file, file)?;
@@ -446,11 +425,7 @@ pub fn scan_repo(repo: &Path) -> AppResult<Expected> {
             .map_err(|error| io_error(format!("cannot read test source '{test_path}': {error}")))?;
         for (spec_name, spec_key) in &spec_keys {
             if references_spec(&content, spec_name) {
-                expected.add_relation(
-                    VALIDATES,
-                    &[("test", test_key.clone()), ("spec", spec_key.clone())],
-                    Provenance::Observed,
-                )?;
+                expected.add_relation(VALIDATES, test_key, spec_key, Provenance::Observed)?;
             }
         }
     }
@@ -490,20 +465,12 @@ pub fn scan_repo(repo: &Path) -> AppResult<Expected> {
         let (tests, examples, lib, package) = parse_command_targets(&command);
         for target_name in tests {
             if let Some(target_key) = target_index.tests.get(&target_name) {
-                expected.add_relation(
-                    CHECKED_BY,
-                    &[("check", check_key.clone()), ("target", target_key.clone())],
-                    Provenance::Observed,
-                )?;
+                expected.add_relation(CHECKED_BY, &check_key, target_key, Provenance::Observed)?;
             }
         }
         for target_name in examples {
             if let Some(target_key) = target_index.examples.get(&target_name) {
-                expected.add_relation(
-                    CHECKED_BY,
-                    &[("check", check_key.clone()), ("target", target_key.clone())],
-                    Provenance::Observed,
-                )?;
+                expected.add_relation(CHECKED_BY, &check_key, target_key, Provenance::Observed)?;
             }
         }
         if lib {
@@ -511,7 +478,8 @@ pub fn scan_repo(repo: &Path) -> AppResult<Expected> {
                 if let Some(target_key) = target_index.libs_by_package.get(&package_name) {
                     expected.add_relation(
                         CHECKED_BY,
-                        &[("check", check_key.clone()), ("target", target_key.clone())],
+                        &check_key,
+                        target_key,
                         Provenance::Observed,
                     )?;
                 }
@@ -519,7 +487,8 @@ pub fn scan_repo(repo: &Path) -> AppResult<Expected> {
                 for target_key in &target_index.all_libs {
                     expected.add_relation(
                         CHECKED_BY,
-                        &[("check", check_key.clone()), ("target", target_key.clone())],
+                        &check_key,
+                        target_key,
                         Provenance::Observed,
                     )?;
                 }

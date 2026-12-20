@@ -3,12 +3,12 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 
-use meros_core::{AlgebraicAnnotation, BoundStore, ObjectId, Store};
+use meros::{AlgebraicAnnotation, BoundStore, ObjectId, Store};
 use serde_json::{Value, json};
 
 use crate::model::{
-    AppResult, CHECKED_BY, ENTITY, EntityKey, Expected, FACT, IndexEntity, IndexFact,
-    RELATION_SCHEMAS, STORE_ID, VALIDATES, collect_existing, expected_derived_keys, io_error,
+    AppResult, CHECKED_BY, ENTITY, EntityKey, Expected, FACT, IndexEntity, IndexFact, STORE_ID,
+    VALIDATES, collect_existing, expected_derived_keys, io_error, relation_schemas,
     transitive_rule,
 };
 
@@ -51,7 +51,7 @@ fn rule_label(rule: &AlgebraicAnnotation) -> String {
 
 pub fn state_counts(store: &Store) -> AppResult<Counts> {
     let mut relations = 0;
-    for schema in RELATION_SCHEMAS {
+    for schema in relation_schemas() {
         relations += store.relations_of(schema)?.count();
     }
     Ok(Counts {
@@ -70,7 +70,7 @@ pub fn query_summary(store: &BoundStore) -> AppResult<String> {
     let facts = store.objects_of_type(FACT).count();
     let mut relation_counts: BTreeMap<&str, usize> = BTreeMap::new();
     let mut total_relations = 0;
-    for schema in RELATION_SCHEMAS {
+    for schema in relation_schemas() {
         let count = store.relations_of(schema)?.count();
         total_relations += count;
         relation_counts.insert(schema, count);
@@ -112,16 +112,12 @@ pub fn query_coverage(store: &Store) -> AppResult<String> {
             .unwrap_or_else(|| spec.name.clone());
         let _ = writeln!(&mut out, "spec {} — {}", spec.name, title);
         let mut tests: BTreeMap<String, ObjectId> = BTreeMap::new();
-        for relation in store.involving_role(VALIDATES, "spec", spec_id)? {
-            for (role, object) in store.bindings_of(relation)? {
-                if role == "test" {
-                    let label = map
-                        .get(&object)
-                        .map(|entity| entity.name.clone())
-                        .unwrap_or_else(|| format!("#{}", object.as_raw()));
-                    tests.insert(label, object);
-                }
-            }
+        for (_, object) in VALIDATES.sources(store, spec_id)? {
+            let label = map
+                .get(&object)
+                .map(|entity| entity.name.clone())
+                .unwrap_or_else(|| format!("#{}", object.as_raw()));
+            tests.insert(label, object);
         }
         if tests.is_empty() {
             let _ = writeln!(&mut out, "  (no validating tests)");
@@ -130,13 +126,9 @@ pub fn query_coverage(store: &Store) -> AppResult<String> {
         for (test_name, test_id) in tests {
             let _ = writeln!(&mut out, "  test {test_name}");
             let mut checks = BTreeSet::new();
-            for relation in store.involving_role(CHECKED_BY, "target", test_id)? {
-                for (role, object) in store.bindings_of(relation)? {
-                    if role == "check"
-                        && let Some(entity) = map.get(&object)
-                    {
-                        checks.insert(entity.name.clone());
-                    }
+            for (_, object) in CHECKED_BY.sources(store, test_id)? {
+                if let Some(entity) = map.get(&object) {
+                    checks.insert(entity.name.clone());
                 }
             }
             if checks.is_empty() {
@@ -168,12 +160,8 @@ pub fn query_checks(store: &Store) -> AppResult<String> {
     let mut uncovered = Vec::new();
     for (check_id, check) in checks {
         let mut targets = BTreeSet::new();
-        for relation in store.involving_role(CHECKED_BY, "check", check_id)? {
-            for (role, object) in store.bindings_of(relation)? {
-                if role == "target" {
-                    targets.insert(entity_label(&map, object));
-                }
-            }
+        for (_, object) in CHECKED_BY.targets(store, check_id)? {
+            targets.insert(entity_label(&map, object));
         }
         if targets.is_empty() {
             uncovered.push(format!("  {}", check.name));
@@ -309,7 +297,7 @@ pub fn export_json(store: &BoundStore) -> AppResult<Value> {
         .collect();
 
     let mut relation_entries: Vec<(String, String, u64, Value)> = Vec::new();
-    for schema in RELATION_SCHEMAS {
+    for schema in relation_schemas() {
         for relation in store.relations_of(schema)? {
             let provenance = store
                 .provenance_of(relation)
@@ -385,7 +373,7 @@ pub fn check_drift(store: &BoundStore, expected: &Expected) -> AppResult<Vec<Str
         drift.push(format!("store_id differs from '{STORE_ID}'"));
     }
     let actual_schemas: BTreeSet<String> = store.schemas().map(str::to_owned).collect();
-    let expected_schemas: BTreeSet<String> = RELATION_SCHEMAS
+    let expected_schemas: BTreeSet<String> = relation_schemas()
         .iter()
         .map(|schema| (*schema).to_owned())
         .collect();
@@ -546,9 +534,9 @@ pub fn check_drift(store: &BoundStore, expected: &Expected) -> AppResult<Vec<Str
 #[cfg(test)]
 pub fn derived_count(store: &Store) -> AppResult<usize> {
     let mut count = 0;
-    for schema in RELATION_SCHEMAS {
+    for schema in relation_schemas() {
         for relation in store.relations_of(schema)? {
-            if store.provenance_of(relation) == Some(meros_core::Provenance::Derived) {
+            if store.provenance_of(relation) == Some(meros::Provenance::Derived) {
                 count += 1;
             }
         }

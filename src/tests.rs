@@ -2,18 +2,23 @@ use std::fs;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use meros_core::{BoundStore, DeriveExt, Provenance};
+use meros::{BoundStore, DeriveExt, Provenance};
 
 use crate::model::{
-    CHECKED_BY, CONTAINS, DEPENDS_ON, ENTITY, ExpectedRelation, RelKey, STORE_ID, VALIDATES,
-    apply_expected, build_registry, ensure_schema, expected_derived_keys, load_state, save_state,
-    store_id,
+    ENTITY, ExpectedRelation, RelKey, STORE_ID, apply_expected, build_registry, ensure_schema,
+    expected_derived_keys, load_state, save_state, store_id,
 };
 use crate::query::{
     check_drift, derived_count, export_json, query_checks, query_coverage, query_entities,
     query_relations, query_summary, state_counts,
 };
 use crate::scan::scan_repo;
+
+// Verify the identifiers in the external format independently of the role descriptors.
+const CONTAINS: &str = "index.contains";
+const VALIDATES: &str = "index.validates";
+const CHECKED_BY: &str = "index.checked_by";
+const DEPENDS_ON: &str = "index.depends_on";
 
 static NEXT_ID: AtomicUsize = AtomicUsize::new(0);
 
@@ -102,11 +107,7 @@ fn make_fixture(name: &str) -> TempDir {
 
 fn fresh_store_with_state(
     repo: &std::path::Path,
-) -> (
-    BoundStore,
-    meros_core::CodecRegistry,
-    crate::model::Expected,
-) {
+) -> (BoundStore, meros::CodecRegistry, crate::model::Expected) {
     let registry = build_registry().unwrap();
     let mut store = BoundStore::new(store_id().unwrap());
     ensure_schema(&mut store).unwrap();
@@ -384,4 +385,58 @@ fn csr_recovery_queries_and_json_export_are_consistent() {
     assert_eq!(counts.entities, expected.entities.len());
     assert_eq!(counts.facts, expected.facts.len());
     assert!(counts.relations > expected.direct.len());
+}
+
+#[test]
+fn updating_a_spec_link_preserves_other_ids_and_resolves_both_query_directions() {
+    let dir = make_fixture("link-update");
+    let (mut store, registry, _) = fresh_store_with_state(&dir.path);
+    let unchanged = store.relations_of(CHECKED_BY).unwrap().collect::<Vec<_>>();
+    let before = store.revision().as_u64();
+
+    write_file(&dir.path.join("specs/gamma.md"), "# Gamma Spec\n");
+    write_file(
+        &dir.path.join("crates/a/tests/spec_a.rs"),
+        "// specs/gamma.md\n#[test]\nfn ok() {}\n",
+    );
+    let expected = scan_repo(&dir.path).unwrap();
+    let stats = apply_expected(&mut store, &expected).unwrap();
+    assert_eq!((stats.inserted_relations, stats.removed_relations), (1, 2));
+    let bytes = store.export(&registry).unwrap();
+    let recovered = BoundStore::recover(&bytes, &store_id().unwrap(), &registry).unwrap();
+    assert_eq!(recovered.revision().as_u64(), before + 1);
+    assert!(recovered.relations_of(CHECKED_BY).unwrap().eq(unchanged));
+    assert!(check_drift(&recovered, &expected).unwrap().is_empty());
+    assert_eq!(
+        query_coverage(&recovered).unwrap(),
+        concat!(
+            "spec alpha — Alpha Spec\n  (no validating tests)\n",
+            "spec beta — Beta Spec\n  (no validating tests)\n",
+            "spec gamma — Gamma Spec\n  test spec_a\n    checks: test-a\n",
+        )
+    );
+    assert!(
+        query_checks(&recovered)
+            .unwrap()
+            .contains("test-a -> target.test:spec_a")
+    );
+}
+
+#[test]
+fn removing_and_restoring_a_dependency_rebuilds_transitive_results() {
+    let dir = make_fixture("dependency-update");
+    let (mut store, _, original) = fresh_store_with_state(&dir.path);
+    let before = store.revision().as_u64();
+    write_file(
+        &dir.path.join("crates/b/Cargo.toml"),
+        "[package]\nname = \"b\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+    );
+    let reduced = scan_repo(&dir.path).unwrap();
+    apply_expected(&mut store, &reduced).unwrap();
+    assert_eq!(derived_count(&store).unwrap(), 0);
+    assert!(check_drift(&store, &reduced).unwrap().is_empty());
+    let stats = apply_expected(&mut store, &original).unwrap();
+    assert_eq!(stats.derived_relations, 1);
+    assert!(check_drift(&store, &original).unwrap().is_empty());
+    assert_eq!(store.revision().as_u64(), before + 2);
 }

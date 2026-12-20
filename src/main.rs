@@ -9,7 +9,7 @@ mod scan;
 use std::env;
 use std::path::PathBuf;
 
-use meros_core::BoundStore;
+use meros::BoundStore;
 
 use crate::model::{
     AppResult, STORE_ID, apply_expected, ensure_schema, io_error, load_state, save_state, store_id,

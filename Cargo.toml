@@ -2,15 +2,17 @@
 
 [package]
 name = "meros-repo-index"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 license = "MIT OR Apache-2.0"
-repository = "https://github.com/MCB-SMART-BOY/meros"
-rust-version = "1.88"
-description = "Persistent repository relation index consumer built on meros-core"
-publish = false
+repository = "https://github.com/MCB-SMART-BOY/meros-repo-index"
+readme = "README.md"
+description = "Index Rust workspace dependencies, documents, tests and verification links in a local Meros store"
+categories = ["command-line-utilities", "development-tools"]
+keywords = ["cargo", "dependencies", "index", "meros"]
+include = ["src/**", "Cargo.toml", "Cargo.lock", "README.md", "CHANGELOG.md", "LICENSE-*"]
 
 [dependencies]
-meros-core = { version = "0.3.0", path = "../meros/crates/meros-core" }
+meros = "0.4.1"
 serde_json = "1"
 toml = "0.9"

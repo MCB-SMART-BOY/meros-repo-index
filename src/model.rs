@@ -6,19 +6,27 @@ use std::fs;
 use std::io;
 use std::path::Path;
 
-use meros_core::{
-    AlgebraicAnnotation, BoundStore, CodecError, CodecRegistry, DeriveTransactionExt, MerosError,
-    Multiplicity, ObjectId, Provenance, RoleTarget, Store, StoreId,
+use meros::{
+    AlgebraicAnnotation, BoundStore, CodecError, CodecRegistry, DeriveTransactionExt, Links,
+    MerosError, ObjectId, Provenance, Store, StoreId,
 };
 
 pub const STORE_ID: &str = "meros-repo-index-v1";
 pub const ENTITY: &str = "index.entity";
 pub const FACT: &str = "index.fact";
-pub const CONTAINS: &str = "index.contains";
-pub const VALIDATES: &str = "index.validates";
-pub const CHECKED_BY: &str = "index.checked_by";
-pub const DEPENDS_ON: &str = "index.depends_on";
-pub const RELATION_SCHEMAS: [&str; 4] = [CONTAINS, VALIDATES, CHECKED_BY, DEPENDS_ON];
+pub const CONTAINS: Links<'static> = Links::new("index.contains", "container", "contained");
+pub const VALIDATES: Links<'static> = Links::new("index.validates", "test", "spec");
+pub const CHECKED_BY: Links<'static> = Links::new("index.checked_by", "check", "target");
+const DEPENDENT: &str = "dependent";
+const DEPENDENCY: &str = "dependency";
+pub const DEPENDS_ON: Links<'static> = Links::new("index.depends_on", DEPENDENT, DEPENDENCY);
+
+// Keep registration order stable so newly created CSR files retain the same schema IDs.
+const RELATIONS: [Links<'static>; 4] = [CONTAINS, VALIDATES, CHECKED_BY, DEPENDS_ON];
+
+pub fn relation_schemas() -> [&'static str; 4] {
+    RELATIONS.map(Links::schema)
+}
 
 pub type AppResult<T> = Result<T, Box<dyn Error>>;
 pub type EntityKey = (String, String);
@@ -117,7 +125,8 @@ pub fn ensure_schema(store: &mut BoundStore) -> AppResult<()> {
     let existing: Vec<String> = store.schemas().map(str::to_owned).collect();
     if !existing.is_empty() {
         let actual: BTreeSet<String> = existing.into_iter().collect();
-        let expected: BTreeSet<String> = RELATION_SCHEMAS.iter().map(|s| (*s).to_owned()).collect();
+        let expected: BTreeSet<String> =
+            relation_schemas().iter().map(|s| (*s).to_owned()).collect();
         if actual != expected {
             return Err(io_error(format!(
                 "state has unexpected schema set: {actual:?} != {expected:?}"
@@ -129,42 +138,10 @@ pub fn ensure_schema(store: &mut BoundStore) -> AppResult<()> {
     // immutable once created and are preserved by CSR recovery.
     store.register_type::<IndexEntity>(ENTITY)?;
     store.register_type::<IndexFact>(FACT)?;
-    let entity_target = RoleTarget::Data(ENTITY.into());
-    store.register_schema(
-        CONTAINS,
-        [
-            ("container", entity_target.clone(), Multiplicity::ExactlyOne),
-            ("contained", entity_target.clone(), Multiplicity::ExactlyOne),
-        ],
-    )?;
-    store.register_schema(
-        VALIDATES,
-        [
-            ("test", entity_target.clone(), Multiplicity::ExactlyOne),
-            ("spec", entity_target.clone(), Multiplicity::ExactlyOne),
-        ],
-    )?;
-    store.register_schema(
-        CHECKED_BY,
-        [
-            ("check", entity_target.clone(), Multiplicity::ExactlyOne),
-            ("target", entity_target.clone(), Multiplicity::ExactlyOne),
-        ],
-    )?;
-    store.register_schema(
-        DEPENDS_ON,
-        [
-            ("dependent", entity_target.clone(), Multiplicity::ExactlyOne),
-            ("dependency", entity_target, Multiplicity::ExactlyOne),
-        ],
-    )?;
-    store.declare_algebra(
-        DEPENDS_ON,
-        AlgebraicAnnotation::Transitive {
-            r_from: "dependent".into(),
-            r_to: "dependency".into(),
-        },
-    )?;
+    for links in RELATIONS {
+        links.register(store, ENTITY, ENTITY)?;
+    }
+    store.declare_algebra(DEPENDS_ON.schema(), transitive_rule())?;
     Ok(())
 }
 
@@ -278,17 +255,21 @@ impl Expected {
 
     pub fn add_relation(
         &mut self,
-        schema: &str,
-        bindings: &[(&str, EntityKey)],
+        links: Links<'_>,
+        source: &EntityKey,
+        target: &EntityKey,
         provenance: Provenance,
     ) -> AppResult<()> {
-        if !RELATION_SCHEMAS.contains(&schema) {
+        let schema = links.schema();
+        if !relation_schemas().contains(&schema) {
             return Err(io_error(format!("unknown index schema '{schema}'")));
         }
-        let bindings: Vec<(String, EntityKey)> = bindings
-            .iter()
-            .map(|(role, key)| ((*role).to_owned(), key.clone()))
-            .collect();
+        // Scan using repository keys. Store IDs are assigned later in the transaction.
+        let bindings = links
+            .bindings(source, target)
+            .into_iter()
+            .map(|(role, key)| (role.to_owned(), key.clone()))
+            .collect::<Vec<_>>();
         for (_, key) in &bindings {
             if !self.entities.contains_key(key) {
                 return Err(io_error(format!(
@@ -319,20 +300,24 @@ impl Expected {
 
 pub fn transitive_rule() -> AlgebraicAnnotation {
     AlgebraicAnnotation::Transitive {
-        r_from: "dependent".into(),
-        r_to: "dependency".into(),
+        r_from: DEPENDENT.into(),
+        r_to: DEPENDENCY.into(),
     }
 }
 
 pub fn expected_derived_keys(expected: &Expected) -> BTreeSet<RelKey> {
     let mut edges: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
-    for key in expected.direct.keys().filter(|k| k.schema == DEPENDS_ON) {
+    for key in expected
+        .direct
+        .keys()
+        .filter(|k| k.schema == DEPENDS_ON.schema())
+    {
         let mut dependent = None;
         let mut dependency = None;
         for (role, entity) in &key.bindings {
-            if role == "dependent" {
+            if role == DEPENDENT {
                 dependent = Some(entity.1.clone());
-            } else if role == "dependency" {
+            } else if role == DEPENDENCY {
                 dependency = Some(entity.1.clone());
             }
         }
@@ -357,17 +342,13 @@ pub fn expected_derived_keys(expected: &Expected) -> BTreeSet<RelKey> {
             }
         }
         for target in seen {
-            let bindings = vec![
-                (
-                    "dependent".to_owned(),
+            let bindings = DEPENDS_ON
+                .bindings(
                     ("package".to_owned(), start.clone()),
-                ),
-                (
-                    "dependency".to_owned(),
                     ("package".to_owned(), target.clone()),
-                ),
-            ];
-            let key = RelKey::new(DEPENDS_ON, &bindings);
+                )
+                .map(|(role, key)| (role.to_owned(), key));
+            let key = RelKey::new(DEPENDS_ON.schema(), &bindings);
             if !expected.direct.contains_key(&key) {
                 closure.insert(key);
             }
@@ -411,7 +392,7 @@ pub fn collect_existing(store: &Store) -> Result<ExistingState, MerosError> {
         let key = (payload.subject.clone(), payload.kind.clone());
         state.facts.entry(key).or_default().push((id, payload));
     }
-    for schema in RELATION_SCHEMAS {
+    for schema in relation_schemas() {
         for id in store.relations_of(schema)? {
             let provenance = store.provenance_of(id).ok_or(MerosError::NotFound(id))?;
             let mut bindings = Vec::new();
@@ -528,14 +509,14 @@ pub fn apply_expected(store: &mut BoundStore, expected: &Expected) -> AppResult<
             }
         }
         let depends_direct_changed = existing.direct.iter().any(|(key, records)| {
-            key.schema == DEPENDS_ON
+            key.schema == DEPENDS_ON.schema()
                 && records
                     .iter()
                     .any(|record| relations_to_remove.contains(&record.id))
         }) || expected
             .direct
             .keys()
-            .any(|key| key.schema == DEPENDS_ON && !kept_direct_keys.contains(key));
+            .any(|key| key.schema == DEPENDS_ON.schema() && !kept_direct_keys.contains(key));
 
         let derived_matches = existing.derived.len() == expected_derived.len()
             && expected_derived.iter().all(|key| {
