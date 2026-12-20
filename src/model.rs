@@ -1,4 +1,4 @@
-//! L2 owned types, Codec registration, schemas and the transactional diff.
+//! Repository objects, their CSR codecs and transactional reconciliation.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::error::Error;
@@ -6,31 +6,32 @@ use std::fs;
 use std::io;
 use std::path::Path;
 
+use meros::relations::Edge;
 use meros::{
     AlgebraicAnnotation, BoundStore, CodecError, CodecRegistry, DeriveTransactionExt, Links,
-    MerosError, ObjectId, Provenance, Store, StoreId,
+    MerosError, Multiplicity, ObjectId, ObjectMap, Objects, Provenance, RoleTarget, Store, StoreId,
+    Transaction, commit, put,
 };
 
 pub const STORE_ID: &str = "meros-repo-index-v1";
-pub const ENTITY: &str = "index.entity";
-pub const FACT: &str = "index.fact";
+pub const ENTITY: Objects<IndexEntity> = Objects::new("index.entity");
+pub const FACT: Objects<IndexFact> = Objects::new("index.fact");
 pub const CONTAINS: Links<'static> = Links::new("index.contains", "container", "contained");
 pub const VALIDATES: Links<'static> = Links::new("index.validates", "test", "spec");
 pub const CHECKED_BY: Links<'static> = Links::new("index.checked_by", "check", "target");
-const DEPENDENT: &str = "dependent";
-const DEPENDENCY: &str = "dependency";
-pub const DEPENDS_ON: Links<'static> = Links::new("index.depends_on", DEPENDENT, DEPENDENCY);
+pub const DEPENDS_ON: Links<'static> = Links::new("index.depends_on", "dependent", "dependency");
 
 // Keep registration order stable so newly created CSR files retain the same schema IDs.
-const RELATIONS: [Links<'static>; 4] = [CONTAINS, VALIDATES, CHECKED_BY, DEPENDS_ON];
+pub const RELATIONS: [Links<'static>; 4] = [CONTAINS, VALIDATES, CHECKED_BY, DEPENDS_ON];
 
 pub fn relation_schemas() -> [&'static str; 4] {
     RELATIONS.map(Links::schema)
 }
 
 pub type AppResult<T> = Result<T, Box<dyn Error>>;
-pub type EntityKey = (String, String);
-pub type FactKey = (String, String);
+pub type BusinessKey = (String, String);
+pub type EntityKey = BusinessKey;
+pub type FactKey = BusinessKey;
 
 pub fn io_error(message: impl Into<String>) -> Box<dyn Error> {
     Box::new(io::Error::other(message.into()))
@@ -48,6 +49,12 @@ pub struct IndexFact {
     pub subject: String,
     pub kind: String,
     pub value: String,
+}
+
+impl IndexEntity {
+    fn key(&self) -> EntityKey {
+        (self.kind.clone(), self.name.clone())
+    }
 }
 
 fn encode_parts(parts: [&str; 3]) -> Result<Vec<u8>, CodecError> {
@@ -111,35 +118,80 @@ fn decode_fact(bytes: &[u8]) -> Result<IndexFact, CodecError> {
 
 pub fn build_registry() -> Result<CodecRegistry, CodecError> {
     let mut registry = CodecRegistry::new();
-    registry.register_payload_codec::<IndexEntity, _, _>(
-        ENTITY,
-        1,
-        encode_entity,
-        decode_entity,
-    )?;
-    registry.register_payload_codec::<IndexFact, _, _>(FACT, 1, encode_fact, decode_fact)?;
+    ENTITY.register_codec(&mut registry, 1, encode_entity, decode_entity)?;
+    FACT.register_codec(&mut registry, 1, encode_fact, decode_fact)?;
     Ok(registry)
 }
 
+// CSR verifies each row against its own schema. Also require the index's
+// declarations, including rules that may not have produced any rows yet.
+fn validate_link(store: &Store, links: Links<'_>) -> AppResult<()> {
+    let name = links.schema();
+    let schema = store
+        .schema(name)
+        .ok_or_else(|| MerosError::SchemaNotFound(name.into()))?;
+    let roles = schema.roles();
+    if roles.len() != 2 {
+        return Err(io_error(format!(
+            "schema '{name}' must declare exactly two roles"
+        )));
+    }
+    for role in [links.source_role(), links.target_role()] {
+        let spec = roles
+            .iter()
+            .find(|spec| spec.name() == role)
+            .ok_or_else(|| MerosError::UnknownRole {
+                schema: name.into(),
+                role: role.into(),
+            })?;
+        if spec.multiplicity() != Multiplicity::ExactlyOne
+            || !matches!(spec.target(), RoleTarget::Data(key) if key.as_str() == ENTITY.key())
+        {
+            return Err(io_error(format!(
+                "schema '{name}' role '{role}' must bind exactly one '{}'",
+                ENTITY.key()
+            )));
+        }
+    }
+    let rule = (name == DEPENDS_ON.schema()).then(transitive_rule);
+    if schema.algebra() != rule.as_ref() {
+        return Err(io_error(format!(
+            "schema '{name}' has incompatible algebra: expected {rule:?}, found {:?}",
+            schema.algebra()
+        )));
+    }
+    Ok(())
+}
+
+fn validate_schema(store: &Store) -> AppResult<()> {
+    for links in RELATIONS {
+        validate_link(store, links)?;
+    }
+    Ok(())
+}
+
+pub fn index_edges(store: &Store, links: Links<'_>) -> AppResult<Vec<Edge>> {
+    validate_link(store, links)?;
+    Ok(links.strict_edges(store)?)
+}
+
 pub fn ensure_schema(store: &mut BoundStore) -> AppResult<()> {
-    let existing: Vec<String> = store.schemas().map(str::to_owned).collect();
-    if !existing.is_empty() {
-        let actual: BTreeSet<String> = existing.into_iter().collect();
-        let expected: BTreeSet<String> =
-            relation_schemas().iter().map(|s| (*s).to_owned()).collect();
+    let actual: BTreeSet<_> = store.schemas().collect();
+    if !actual.is_empty() {
+        let expected = BTreeSet::from(relation_schemas());
         if actual != expected {
             return Err(io_error(format!(
                 "state has unexpected schema set: {actual:?} != {expected:?}"
             )));
         }
-        return Ok(());
+        return validate_schema(store);
     }
     // Registration before the data transaction: type/schema declarations are
     // immutable once created and are preserved by CSR recovery.
-    store.register_type::<IndexEntity>(ENTITY)?;
-    store.register_type::<IndexFact>(FACT)?;
+    ENTITY.register(store)?;
+    FACT.register(store)?;
     for links in RELATIONS {
-        links.register(store, ENTITY, ENTITY)?;
+        links.register_roles(store, ENTITY.role(), ENTITY.role())?;
     }
     store.declare_algebra(DEPENDS_ON.schema(), transitive_rule())?;
     Ok(())
@@ -155,6 +207,7 @@ pub fn load_state(path: &Path) -> AppResult<(BoundStore, CodecRegistry)> {
         .map_err(|error| io_error(format!("cannot read state '{}': {error}", path.display())))?;
     let id = store_id()?;
     let store = BoundStore::recover(&bytes, &id, &registry)?;
+    validate_schema(&store)?;
     Ok((store, registry))
 }
 
@@ -184,25 +237,35 @@ pub fn save_state(path: &Path, store: &BoundStore, registry: &CodecRegistry) -> 
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct RelKey {
-    pub schema: String,
-    pub bindings: Vec<(String, EntityKey)>,
+    pub schema: &'static str,
+    pub bindings: [(&'static str, EntityKey); 2],
 }
 
 impl RelKey {
-    pub fn new(schema: &str, bindings: &[(String, EntityKey)]) -> Self {
-        let mut bindings = bindings.to_vec();
+    pub fn new(links: Links<'static>, source: EntityKey, target: EntityKey) -> Self {
+        // The v1 index allocates relation IDs in lexical role order.
+        let mut bindings = links.bindings(source, target);
         bindings.sort();
         Self {
-            schema: schema.to_owned(),
+            schema: links.schema(),
             bindings,
+        }
+    }
+
+    // The CSR bindings themselves retain source-to-target order.
+    fn endpoints(&self, links: Links<'_>) -> (&EntityKey, &EntityKey) {
+        let [(first_role, first), (_, second)] = &self.bindings;
+        if *first_role == links.source_role() {
+            (first, second)
+        } else {
+            (second, first)
         }
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ExpectedRelation {
     pub provenance: Provenance,
-    pub bindings: Vec<(String, EntityKey)>,
+    pub links: Links<'static>,
 }
 
 #[derive(Default)]
@@ -255,7 +318,7 @@ impl Expected {
 
     pub fn add_relation(
         &mut self,
-        links: Links<'_>,
+        links: Links<'static>,
         source: &EntityKey,
         target: &EntityKey,
         provenance: Provenance,
@@ -264,13 +327,7 @@ impl Expected {
         if !relation_schemas().contains(&schema) {
             return Err(io_error(format!("unknown index schema '{schema}'")));
         }
-        // Scan using repository keys. Store IDs are assigned later in the transaction.
-        let bindings = links
-            .bindings(source, target)
-            .into_iter()
-            .map(|(role, key)| (role.to_owned(), key.clone()))
-            .collect::<Vec<_>>();
-        for (_, key) in &bindings {
+        for key in [source, target] {
             if !self.entities.contains_key(key) {
                 return Err(io_error(format!(
                     "relation '{schema}' references missing entity {}:{}",
@@ -278,7 +335,7 @@ impl Expected {
                 )));
             }
         }
-        let key = RelKey::new(schema, &bindings);
+        let key = RelKey::new(links, source.clone(), target.clone());
         if let Some(previous) = self.direct.get(&key) {
             if previous.provenance != provenance {
                 return Err(io_error(format!(
@@ -287,68 +344,42 @@ impl Expected {
             }
             return Ok(());
         }
-        self.direct.insert(
-            key,
-            ExpectedRelation {
-                provenance,
-                bindings,
-            },
-        );
+        self.direct
+            .insert(key, ExpectedRelation { provenance, links });
         Ok(())
     }
 }
 
 pub fn transitive_rule() -> AlgebraicAnnotation {
     AlgebraicAnnotation::Transitive {
-        r_from: DEPENDENT.into(),
-        r_to: DEPENDENCY.into(),
+        r_from: DEPENDS_ON.source_role().into(),
+        r_to: DEPENDS_ON.target_role().into(),
     }
 }
 
 pub fn expected_derived_keys(expected: &Expected) -> BTreeSet<RelKey> {
-    let mut edges: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    let mut edges: BTreeMap<&EntityKey, Vec<&EntityKey>> = BTreeMap::new();
     for key in expected
         .direct
         .keys()
         .filter(|k| k.schema == DEPENDS_ON.schema())
     {
-        let mut dependent = None;
-        let mut dependency = None;
-        for (role, entity) in &key.bindings {
-            if role == DEPENDENT {
-                dependent = Some(entity.1.clone());
-            } else if role == DEPENDENCY {
-                dependency = Some(entity.1.clone());
-            }
-        }
-        if let (Some(from), Some(to)) = (dependent, dependency) {
-            edges.entry(from).or_default().insert(to);
-        }
+        let (dependent, dependency) = key.endpoints(DEPENDS_ON);
+        edges.entry(dependent).or_default().push(dependency);
     }
     let mut closure = BTreeSet::new();
-    for start in edges.keys() {
+    for (&start, next) in &edges {
         let mut seen = BTreeSet::new();
-        let mut stack: Vec<String> = edges
-            .get(start)
-            .into_iter()
-            .flat_map(|next| next.iter().cloned())
-            .collect();
+        let mut stack = next.clone();
         while let Some(current) = stack.pop() {
-            if !seen.insert(current.clone()) {
-                continue;
-            }
-            if let Some(next) = edges.get(&current) {
-                stack.extend(next.iter().cloned());
+            if seen.insert(current)
+                && let Some(next) = edges.get(current)
+            {
+                stack.extend(next);
             }
         }
         for target in seen {
-            let bindings = DEPENDS_ON
-                .bindings(
-                    ("package".to_owned(), start.clone()),
-                    ("package".to_owned(), target.clone()),
-                )
-                .map(|(role, key)| (role.to_owned(), key));
-            let key = RelKey::new(DEPENDS_ON.schema(), &bindings);
+            let key = RelKey::new(DEPENDS_ON, start.clone(), target.clone());
             if !expected.direct.contains_key(&key) {
                 closure.insert(key);
             }
@@ -359,66 +390,89 @@ pub fn expected_derived_keys(expected: &Expected) -> BTreeSet<RelKey> {
 
 // -- diff and transactional reconciliation ----------------------------------
 
-#[derive(Clone)]
+// A recovered snapshot can contain duplicate keys. Keep all IDs in store order
+// until check reports them or update chooses the first survivor.
+pub type RecordIds = BTreeMap<BusinessKey, Vec<ObjectId>>;
+
 pub struct ExistingRelation {
-    pub id: ObjectId,
+    pub edge: Edge,
     pub provenance: Provenance,
-    pub object_ids: Vec<ObjectId>,
 }
 
+impl ExistingRelation {
+    fn binds_any(&self, removed: &BTreeSet<ObjectId>) -> bool {
+        removed.contains(&self.edge.source) || removed.contains(&self.edge.target)
+    }
+}
+
+#[derive(Default)]
 pub struct ExistingState {
-    pub entities: BTreeMap<EntityKey, Vec<(ObjectId, IndexEntity)>>,
-    pub facts: BTreeMap<FactKey, Vec<(ObjectId, IndexFact)>>,
+    pub entities: RecordIds,
+    pub facts: RecordIds,
     pub direct: BTreeMap<RelKey, Vec<ExistingRelation>>,
     pub derived: BTreeMap<RelKey, Vec<ExistingRelation>>,
 }
 
-pub fn collect_existing(store: &Store) -> Result<ExistingState, MerosError> {
-    let mut state = ExistingState {
-        entities: BTreeMap::new(),
-        facts: BTreeMap::new(),
-        direct: BTreeMap::new(),
-        derived: BTreeMap::new(),
-    };
-    let mut id_to_key: BTreeMap<ObjectId, EntityKey> = BTreeMap::new();
-    for id in store.objects_of_type(ENTITY) {
-        let payload = store.get::<IndexEntity>(id)?.clone();
-        let key = (payload.kind.clone(), payload.name.clone());
-        id_to_key.insert(id, key.clone());
-        state.entities.entry(key).or_default().push((id, payload));
+pub fn collect_existing(store: &Store) -> AppResult<ExistingState> {
+    let mut state = ExistingState::default();
+    for row in ENTITY.iter(store) {
+        let (id, entity) = row?;
+        state.entities.entry(entity.key()).or_default().push(id);
     }
-    for id in store.objects_of_type(FACT) {
-        let payload = store.get::<IndexFact>(id)?.clone();
-        let key = (payload.subject.clone(), payload.kind.clone());
-        state.facts.entry(key).or_default().push((id, payload));
+    for row in FACT.iter(store) {
+        let (id, fact) = row?;
+        let key = (fact.subject.clone(), fact.kind.clone());
+        state.facts.entry(key).or_default().push(id);
     }
-    for schema in relation_schemas() {
-        for id in store.relations_of(schema)? {
+    for links in RELATIONS {
+        for edge in index_edges(store, links)? {
+            let id = edge.relation;
             let provenance = store.provenance_of(id).ok_or(MerosError::NotFound(id))?;
-            let mut bindings = Vec::new();
-            let mut object_ids = Vec::new();
-            for (role, object) in store.bindings_of(id)? {
-                let key = id_to_key
-                    .get(&object)
-                    .cloned()
-                    .ok_or(MerosError::NotFound(object))?;
-                bindings.push((role.to_owned(), key));
-                object_ids.push(object);
-            }
-            let key = RelKey::new(schema, &bindings);
-            let record = ExistingRelation {
-                id,
-                provenance,
-                object_ids,
-            };
-            if provenance == Provenance::Derived {
-                state.derived.entry(key).or_default().push(record);
+            let key = RelKey::new(
+                links,
+                store.get::<IndexEntity>(edge.source)?.key(),
+                store.get::<IndexEntity>(edge.target)?.key(),
+            );
+            let records = if provenance == Provenance::Derived {
+                &mut state.derived
             } else {
-                state.direct.entry(key).or_default().push(record);
-            }
+                &mut state.direct
+            };
+            records
+                .entry(key)
+                .or_default()
+                .push(ExistingRelation { edge, provenance });
         }
     }
     Ok(state)
+}
+
+fn removed_ids<T>(existing: &RecordIds, expected: &BTreeMap<BusinessKey, T>) -> BTreeSet<ObjectId> {
+    let mut removed = BTreeSet::new();
+    for (key, ids) in existing {
+        // Only the first ID survives, and only when the key still exists.
+        let keep = usize::from(expected.contains_key(key));
+        removed.extend(ids.iter().skip(keep));
+    }
+    removed
+}
+
+fn put_if_changed<T: Clone + Eq + Send + Sync + 'static>(
+    tx: &mut Transaction<'_>,
+    id: Option<ObjectId>,
+    value: &T,
+    inserted: &mut usize,
+    updated: &mut usize,
+) -> Result<ObjectId, MerosError> {
+    if let Some(id) = id {
+        if tx.get::<T>(id)? == value {
+            return Ok(id);
+        }
+        *updated += 1;
+    } else {
+        *inserted += 1;
+    }
+    put(tx, id, value.clone(), Provenance::Observed)
 }
 
 #[derive(Default, Clone, Debug, PartialEq, Eq)]
@@ -436,158 +490,105 @@ pub struct UpdateStats {
 
 impl UpdateStats {
     pub fn changed(&self) -> bool {
-        self.inserted_entities
-            + self.updated_entities
-            + self.removed_entities
-            + self.inserted_facts
-            + self.updated_facts
-            + self.removed_facts
-            + self.inserted_relations
-            + self.removed_relations
-            + self.derived_relations
-            > 0
+        self != &Self::default()
     }
 }
 
 pub fn apply_expected(store: &mut BoundStore, expected: &Expected) -> AppResult<UpdateStats> {
-    for (key, relation) in &expected.direct {
-        for (_, entity) in &relation.bindings {
-            if !expected.entities.contains_key(entity) {
-                return Err(io_error(format!(
-                    "relation '{}' references missing entity {}:{}",
-                    key.schema, entity.0, entity.1
-                )));
-            }
-        }
-    }
     let expected_derived = expected_derived_keys(expected);
-    let stats = store.transaction(|txn| -> Result<UpdateStats, MerosError> {
+    let result = commit(store, |txn| -> AppResult<UpdateStats> {
         let existing = collect_existing(txn)?;
-        let mut stats = UpdateStats::default();
-
-        let mut kept_entities: BTreeMap<EntityKey, (ObjectId, IndexEntity)> = BTreeMap::new();
-        let mut removed_entity_ids: BTreeSet<ObjectId> = BTreeSet::new();
-        for (key, records) in &existing.entities {
-            if expected.entities.contains_key(key) {
-                let (id, payload) = records[0].clone();
-                kept_entities.insert(key.clone(), (id, payload));
-                removed_entity_ids.extend(records.iter().skip(1).map(|(id, _)| *id));
-            } else {
-                removed_entity_ids.extend(records.iter().map(|(id, _)| *id));
-            }
-        }
-
-        let mut kept_facts: BTreeMap<FactKey, (ObjectId, IndexFact)> = BTreeMap::new();
-        let mut removed_fact_ids: BTreeSet<ObjectId> = BTreeSet::new();
-        for (key, records) in &existing.facts {
-            if expected.facts.contains_key(key) {
-                let (id, payload) = records[0].clone();
-                kept_facts.insert(key.clone(), (id, payload));
-                removed_fact_ids.extend(records.iter().skip(1).map(|(id, _)| *id));
-            } else {
-                removed_fact_ids.extend(records.iter().map(|(id, _)| *id));
-            }
-        }
-
-        let mut relations_to_remove: BTreeSet<ObjectId> = BTreeSet::new();
-        let mut kept_direct_keys: BTreeSet<RelKey> = BTreeSet::new();
+        let removed_entity_ids = removed_ids(&existing.entities, &expected.entities);
+        let removed_fact_ids = removed_ids(&existing.facts, &expected.facts);
+        let mut relations_to_remove = BTreeSet::new();
+        let mut kept_direct_keys = BTreeSet::new();
+        let mut removed_dependency = false;
         for (key, records) in &existing.direct {
             let expected_provenance = expected.direct.get(key).map(|rel| rel.provenance);
-            let mut kept_one = false;
             for record in records {
-                let binds_removed = record
-                    .object_ids
-                    .iter()
-                    .any(|id| removed_entity_ids.contains(id));
-                let valid = expected_provenance == Some(record.provenance) && !binds_removed;
-                if valid && !kept_one {
-                    kept_one = true;
-                    kept_direct_keys.insert(key.clone());
-                } else {
-                    relations_to_remove.insert(record.id);
+                if expected_provenance == Some(record.provenance)
+                    && !record.binds_any(&removed_entity_ids)
+                    && kept_direct_keys.insert(key)
+                {
+                    continue;
                 }
+                relations_to_remove.insert(record.edge.relation);
+                removed_dependency |= key.schema == DEPENDS_ON.schema();
             }
         }
-        let depends_direct_changed = existing.direct.iter().any(|(key, records)| {
-            key.schema == DEPENDS_ON.schema()
-                && records
-                    .iter()
-                    .any(|record| relations_to_remove.contains(&record.id))
-        }) || expected
+        let added_dependency = expected
             .direct
             .keys()
             .any(|key| key.schema == DEPENDS_ON.schema() && !kept_direct_keys.contains(key));
-
         let derived_matches = existing.derived.len() == expected_derived.len()
             && expected_derived.iter().all(|key| {
-                existing
-                    .derived
-                    .get(key)
-                    .is_some_and(|records| records.len() == 1)
+                existing.derived.get(key).is_some_and(|records| {
+                    records.len() == 1 && !records[0].binds_any(&removed_entity_ids)
+                })
             });
-        let rebuild_derived = depends_direct_changed || !derived_matches;
+        let rebuild_derived = removed_dependency || added_dependency || !derived_matches;
         if rebuild_derived {
             for records in existing.derived.values() {
-                relations_to_remove.extend(records.iter().map(|record| record.id));
+                relations_to_remove.extend(records.iter().map(|record| record.edge.relation));
             }
         }
 
-        for id in &relations_to_remove {
-            txn.remove(*id)?;
-            stats.removed_relations += 1;
-        }
-        for id in &removed_entity_ids {
-            txn.remove(*id)?;
-            stats.removed_entities += 1;
-        }
-        for id in &removed_fact_ids {
-            txn.remove(*id)?;
-            stats.removed_facts += 1;
+        let mut stats = UpdateStats {
+            removed_relations: relations_to_remove.len(),
+            removed_entities: removed_entity_ids.len(),
+            removed_facts: removed_fact_ids.len(),
+            ..UpdateStats::default()
+        };
+        // Release all referring links before deleting any of their endpoints.
+        for id in relations_to_remove
+            .into_iter()
+            .chain(removed_entity_ids)
+            .chain(removed_fact_ids)
+        {
+            txn.remove(id)?;
         }
 
-        let mut entity_ids: BTreeMap<EntityKey, ObjectId> = kept_entities
-            .iter()
-            .map(|(key, (id, _))| (key.clone(), *id))
-            .collect();
+        let mut entity_ids = ObjectMap::new();
         for (key, entity) in &expected.entities {
-            if let Some((id, previous)) = kept_entities.get(key) {
-                if previous != entity {
-                    txn.update_payload(*id, entity.clone(), Provenance::Observed)?;
-                    stats.updated_entities += 1;
-                }
-            } else {
-                let id = txn.insert(entity.clone(), Provenance::Observed)?;
-                entity_ids.insert(key.clone(), id);
-                stats.inserted_entities += 1;
-            }
+            let id = put_if_changed(
+                txn,
+                existing.entities.get(key).map(|ids| ids[0]),
+                entity,
+                &mut stats.inserted_entities,
+                &mut stats.updated_entities,
+            )?;
+            entity_ids.bind(key, id)?;
         }
 
         for (key, fact) in &expected.facts {
-            if let Some((id, previous)) = kept_facts.get(key) {
-                if previous != fact {
-                    txn.update_payload(*id, fact.clone(), Provenance::Observed)?;
-                    stats.updated_facts += 1;
-                }
-            } else {
-                txn.insert(fact.clone(), Provenance::Observed)?;
-                stats.inserted_facts += 1;
-            }
+            put_if_changed(
+                txn,
+                existing.facts.get(key).map(|ids| ids[0]),
+                fact,
+                &mut stats.inserted_facts,
+                &mut stats.updated_facts,
+            )?;
         }
 
         for (key, relation) in &expected.direct {
             if kept_direct_keys.contains(key) {
                 continue;
             }
-            let mut bindings: Vec<(&str, ObjectId)> = Vec::with_capacity(relation.bindings.len());
-            for (role, entity_key) in &relation.bindings {
-                let Some(id) = entity_ids.get(entity_key).copied() else {
-                    return Err(MerosError::NotFound(
-                        ObjectId::from_raw(1).expect("one is a valid object id"),
-                    ));
-                };
-                bindings.push((role.as_str(), id));
-            }
-            txn.insert_relation(&key.schema, &bindings, relation.provenance)?;
+            let resolve = |entity: &EntityKey| {
+                entity_ids.id(entity).ok_or_else(|| {
+                    io_error(format!(
+                        "relation '{}' references missing entity {}:{}",
+                        key.schema, entity.0, entity.1
+                    ))
+                })
+            };
+            let (source, target) = key.endpoints(relation.links);
+            relation.links.insert_in(
+                txn,
+                resolve(source)?,
+                resolve(target)?,
+                relation.provenance,
+            )?;
             stats.inserted_relations += 1;
         }
 
@@ -596,5 +597,5 @@ pub fn apply_expected(store: &mut BoundStore, expected: &Expected) -> AppResult<
         }
         Ok(stats)
     })?;
-    Ok(stats)
+    Ok(result.value)
 }

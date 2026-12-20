@@ -3,13 +3,13 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 
-use meros::{AlgebraicAnnotation, BoundStore, ObjectId, Store};
+use meros::{AlgebraicAnnotation, BoundStore, MerosError, ObjectId, Store};
 use serde_json::{Value, json};
 
 use crate::model::{
-    AppResult, CHECKED_BY, ENTITY, EntityKey, Expected, FACT, IndexEntity, IndexFact, STORE_ID,
-    VALIDATES, collect_existing, expected_derived_keys, io_error, relation_schemas,
-    transitive_rule,
+    AppResult, BusinessKey, CHECKED_BY, ENTITY, Expected, FACT, IndexEntity, RELATIONS, RecordIds,
+    STORE_ID, VALIDATES, collect_existing, expected_derived_keys, index_edges, io_error,
+    relation_schemas, transitive_rule,
 };
 
 #[derive(Default)]
@@ -19,29 +19,29 @@ pub struct Counts {
     pub relations: usize,
 }
 
-fn entity_map(store: &Store) -> AppResult<BTreeMap<ObjectId, IndexEntity>> {
-    let mut map = BTreeMap::new();
-    for id in store.objects_of_type(ENTITY) {
-        map.insert(id, store.get::<IndexEntity>(id)?.clone());
-    }
-    Ok(map)
+fn sorted_entities(store: &Store) -> AppResult<Vec<(ObjectId, &IndexEntity)>> {
+    let mut rows = ENTITY.iter(store).collect::<Result<Vec<_>, _>>()?;
+    rows.sort_by(|a, b| {
+        (&a.1.kind, &a.1.name, &a.1.path, a.0).cmp(&(&b.1.kind, &b.1.name, &b.1.path, b.0))
+    });
+    Ok(rows)
 }
 
-fn fact_value(store: &Store, subject: &str, kind: &str) -> AppResult<Option<String>> {
-    for id in store.objects_of_type(FACT) {
-        let fact = store.get::<IndexFact>(id)?;
-        if fact.subject == subject && fact.kind == kind {
-            return Ok(Some(fact.value.clone()));
+fn names_of_kind<'a>(store: &'a Store, kind: &str) -> AppResult<Vec<(ObjectId, &'a str)>> {
+    let mut names = Vec::new();
+    for row in ENTITY.iter(store) {
+        let (id, entity) = row?;
+        if entity.kind == kind {
+            names.push((id, entity.name.as_str()));
         }
     }
-    Ok(None)
+    names.sort_by_key(|(_, name)| *name);
+    Ok(names)
 }
 
-fn entity_label(map: &BTreeMap<ObjectId, IndexEntity>, id: ObjectId) -> String {
-    match map.get(&id) {
-        Some(entity) => format!("{}:{}", entity.kind, entity.name),
-        None => format!("#{}", id.as_raw()),
-    }
+fn entity_label(store: &Store, id: ObjectId) -> AppResult<String> {
+    let entity = store.get::<IndexEntity>(id)?;
+    Ok(format!("{}:{}", entity.kind, entity.name))
 }
 
 fn rule_label(rule: &AlgebraicAnnotation) -> String {
@@ -55,25 +55,25 @@ pub fn state_counts(store: &Store) -> AppResult<Counts> {
         relations += store.relations_of(schema)?.count();
     }
     Ok(Counts {
-        entities: store.objects_of_type(ENTITY).count(),
-        facts: store.objects_of_type(FACT).count(),
+        entities: store.objects_of_type(ENTITY.key()).count(),
+        facts: store.objects_of_type(FACT.key()).count(),
         relations,
     })
 }
 
 pub fn query_summary(store: &BoundStore) -> AppResult<String> {
-    let mut entity_counts: BTreeMap<String, usize> = BTreeMap::new();
-    for id in store.objects_of_type(ENTITY) {
-        let entity = store.get::<IndexEntity>(id)?;
-        *entity_counts.entry(entity.kind.clone()).or_default() += 1;
+    let mut entity_counts: BTreeMap<&str, usize> = BTreeMap::new();
+    for row in ENTITY.iter(store) {
+        let (_, entity) = row?;
+        *entity_counts.entry(&entity.kind).or_default() += 1;
     }
-    let facts = store.objects_of_type(FACT).count();
+    let facts = store.objects_of_type(FACT.key()).count();
     let mut relation_counts: BTreeMap<&str, usize> = BTreeMap::new();
     let mut total_relations = 0;
-    for schema in relation_schemas() {
-        let count = store.relations_of(schema)?.count();
+    for links in RELATIONS {
+        let count = index_edges(store, links)?.len();
         total_relations += count;
-        relation_counts.insert(schema, count);
+        relation_counts.insert(links.schema(), count);
     }
     let mut out = String::new();
     let _ = writeln!(
@@ -99,46 +99,48 @@ pub fn query_summary(store: &BoundStore) -> AppResult<String> {
 }
 
 pub fn query_coverage(store: &Store) -> AppResult<String> {
-    let map = entity_map(store)?;
-    let mut specs: Vec<(ObjectId, &IndexEntity)> = map
-        .iter()
-        .filter(|(_, entity)| entity.kind == "spec")
-        .map(|(id, entity)| (*id, entity))
-        .collect();
-    specs.sort_by(|a, b| a.1.name.cmp(&b.1.name));
-    let mut out = String::new();
-    for (spec_id, spec) in specs {
-        let title = fact_value(store, &format!("spec:{}", spec.name), "title")?
-            .unwrap_or_else(|| spec.name.clone());
-        let _ = writeln!(&mut out, "spec {} — {}", spec.name, title);
-        let mut tests: BTreeMap<String, ObjectId> = BTreeMap::new();
-        for (_, object) in VALIDATES.sources(store, spec_id)? {
-            let label = map
-                .get(&object)
-                .map(|entity| entity.name.clone())
-                .unwrap_or_else(|| format!("#{}", object.as_raw()));
-            tests.insert(label, object);
+    let mut titles = BTreeMap::new();
+    for row in FACT.iter(store) {
+        let (_, fact) = row?;
+        if fact.kind == "title" {
+            titles
+                .entry(fact.subject.as_str())
+                .or_insert(fact.value.as_str());
         }
+    }
+    let mut tests_by_spec = BTreeMap::<_, BTreeMap<_, _>>::new();
+    for edge in index_edges(store, VALIDATES)? {
+        let test = store.get::<IndexEntity>(edge.source)?;
+        tests_by_spec
+            .entry(edge.target)
+            .or_default()
+            .insert(&test.name, edge.source);
+    }
+    let mut checks_by_test = BTreeMap::<_, BTreeSet<_>>::new();
+    for edge in index_edges(store, CHECKED_BY)? {
+        let check = store.get::<IndexEntity>(edge.source)?;
+        checks_by_test
+            .entry(edge.target)
+            .or_default()
+            .insert(check.name.as_str());
+    }
+    let mut out = String::new();
+    for (spec_id, spec) in names_of_kind(store, "spec")? {
+        let subject = format!("spec:{spec}");
+        let title = titles.get(subject.as_str()).copied().unwrap_or(spec);
+        let _ = writeln!(&mut out, "spec {spec} — {title}");
+        let tests = tests_by_spec.remove(&spec_id).unwrap_or_default();
         if tests.is_empty() {
             let _ = writeln!(&mut out, "  (no validating tests)");
             continue;
         }
         for (test_name, test_id) in tests {
             let _ = writeln!(&mut out, "  test {test_name}");
-            let mut checks = BTreeSet::new();
-            for (_, object) in CHECKED_BY.sources(store, test_id)? {
-                if let Some(entity) = map.get(&object) {
-                    checks.insert(entity.name.clone());
-                }
-            }
-            if checks.is_empty() {
-                let _ = writeln!(&mut out, "    checks: (none)");
+            if let Some(checks) = checks_by_test.get(&test_id) {
+                let names = checks.iter().copied().collect::<Vec<_>>().join(", ");
+                let _ = writeln!(&mut out, "    checks: {names}");
             } else {
-                let _ = writeln!(
-                    &mut out,
-                    "    checks: {}",
-                    checks.into_iter().collect::<Vec<_>>().join(", ")
-                );
+                let _ = writeln!(&mut out, "    checks: (none)");
             }
         }
     }
@@ -149,26 +151,22 @@ pub fn query_coverage(store: &Store) -> AppResult<String> {
 }
 
 pub fn query_checks(store: &Store) -> AppResult<String> {
-    let map = entity_map(store)?;
-    let mut checks: Vec<(ObjectId, &IndexEntity)> = map
-        .iter()
-        .filter(|(_, entity)| entity.kind == "check")
-        .map(|(id, entity)| (*id, entity))
-        .collect();
-    checks.sort_by(|a, b| a.1.name.cmp(&b.1.name));
+    let mut targets_by_check = BTreeMap::<_, BTreeSet<_>>::new();
+    for edge in index_edges(store, CHECKED_BY)? {
+        targets_by_check
+            .entry(edge.source)
+            .or_default()
+            .insert(entity_label(store, edge.target)?);
+    }
     let mut covered = Vec::new();
     let mut uncovered = Vec::new();
-    for (check_id, check) in checks {
-        let mut targets = BTreeSet::new();
-        for (_, object) in CHECKED_BY.targets(store, check_id)? {
-            targets.insert(entity_label(&map, object));
-        }
+    for (check_id, check) in names_of_kind(store, "check")? {
+        let targets = targets_by_check.remove(&check_id).unwrap_or_default();
         if targets.is_empty() {
-            uncovered.push(format!("  {}", check.name));
+            uncovered.push(format!("  {check}"));
         } else {
             covered.push(format!(
-                "  {} -> {}",
-                check.name,
+                "  {check} -> {}",
                 targets.into_iter().collect::<Vec<_>>().join(", ")
             ));
         }
@@ -192,19 +190,11 @@ pub fn query_checks(store: &Store) -> AppResult<String> {
 }
 
 pub fn query_entities(store: &Store, kind_filter: Option<&str>) -> AppResult<String> {
-    let mut entries: Vec<(ObjectId, IndexEntity)> = Vec::new();
-    for id in store.objects_of_type(ENTITY) {
-        let entity = store.get::<IndexEntity>(id)?.clone();
+    let mut out = String::new();
+    for (id, entity) in sorted_entities(store)? {
         if kind_filter.is_some_and(|kind| kind != entity.kind) {
             continue;
         }
-        entries.push((id, entity));
-    }
-    entries.sort_by(|a, b| {
-        (&a.1.kind, &a.1.name, &a.1.path, a.0).cmp(&(&b.1.kind, &b.1.name, &b.1.path, b.0))
-    });
-    let mut out = String::new();
-    for (id, entity) in entries {
         let _ = writeln!(
             &mut out,
             "{}\t{}\t{}\t{}",
@@ -224,16 +214,28 @@ pub fn query_relations(store: &Store, schema: &str) -> AppResult<String> {
     if store.schema(schema).is_none() {
         return Err(io_error(format!("unknown schema '{schema}'")));
     }
-    let map = entity_map(store)?;
+    let links = RELATIONS.into_iter().find(|links| links.schema() == schema);
+    let ids: Vec<_> = match links {
+        Some(links) => index_edges(store, links)?
+            .into_iter()
+            .map(|edge| edge.relation)
+            .collect(),
+        None => store.relations_of(schema)?.collect(),
+    };
     let mut lines = Vec::new();
-    for relation in store.relations_of(schema)? {
+    for relation in ids {
         let provenance = store
             .provenance_of(relation)
-            .map(|value| value.to_string())
-            .unwrap_or_else(|| "unknown".to_owned());
+            .ok_or(MerosError::NotFound(relation))?;
         let mut parts = Vec::new();
         for (role, object) in store.bindings_of(relation)? {
-            parts.push(format!("{role}={}", entity_label(&map, object)));
+            // Additional schemas may refer to non-entity objects.
+            let label = if links.is_none() && store.type_key(object) != Some(ENTITY.key()) {
+                format!("#{}", object.as_raw())
+            } else {
+                entity_label(store, object)?
+            };
+            parts.push(format!("{role}={label}"));
         }
         let mut line = format!("{schema} {} provenance={provenance}", parts.join(" "));
         if let Some(lineage) = store.lineage_of(relation) {
@@ -261,14 +263,8 @@ pub fn query_relations(store: &Store, schema: &str) -> AppResult<String> {
 }
 
 pub fn export_json(store: &BoundStore) -> AppResult<Value> {
-    let map = entity_map(store)?;
-    let mut entities: Vec<(ObjectId, IndexEntity)> =
-        map.iter().map(|(id, e)| (*id, e.clone())).collect();
-    entities.sort_by(|a, b| {
-        (&a.1.kind, &a.1.name, &a.1.path, a.0).cmp(&(&b.1.kind, &b.1.name, &b.1.path, b.0))
-    });
-    let entities_json: Vec<Value> = entities
-        .iter()
+    let entities_json: Vec<Value> = sorted_entities(store)?
+        .into_iter()
         .map(|(id, entity)| {
             json!({
                 "id": id.as_raw(),
@@ -279,10 +275,7 @@ pub fn export_json(store: &BoundStore) -> AppResult<Value> {
         })
         .collect();
 
-    let mut facts: Vec<(ObjectId, IndexFact)> = Vec::new();
-    for id in store.objects_of_type(FACT) {
-        facts.push((id, store.get::<IndexFact>(id)?.clone()));
-    }
+    let mut facts = FACT.iter(store).collect::<Result<Vec<_>, _>>()?;
     facts.sort_by(|a, b| (&a.1.subject, &a.1.kind, a.0).cmp(&(&b.1.subject, &b.1.kind, b.0)));
     let facts_json: Vec<Value> = facts
         .iter()
@@ -297,17 +290,20 @@ pub fn export_json(store: &BoundStore) -> AppResult<Value> {
         .collect();
 
     let mut relation_entries: Vec<(String, String, u64, Value)> = Vec::new();
-    for schema in relation_schemas() {
-        for relation in store.relations_of(schema)? {
+    for links in RELATIONS {
+        let schema = links.schema();
+        for edge in index_edges(store, links)? {
+            let relation = edge.relation;
             let provenance = store
                 .provenance_of(relation)
-                .map(|value| value.to_string())
-                .unwrap_or_else(|| "unknown".to_owned());
+                .ok_or(MerosError::NotFound(relation))?
+                .to_string();
+            // Keep the stored order, including snapshots written target first.
             let mut bindings = Vec::new();
             let mut roles: BTreeMap<String, Vec<String>> = BTreeMap::new();
             let mut sort_bindings = Vec::new();
             for (role, object) in store.bindings_of(relation)? {
-                let target = entity_label(&map, object);
+                let target = entity_label(store, object)?;
                 sort_bindings.push(format!("{role}={target}"));
                 roles
                     .entry(role.to_owned())
@@ -367,16 +363,51 @@ pub fn export_json(store: &BoundStore) -> AppResult<Value> {
     }))
 }
 
+fn check_records<T: std::fmt::Debug + Eq + Send + Sync + 'static>(
+    store: &Store,
+    label: &str,
+    records: &RecordIds,
+    expected: &BTreeMap<BusinessKey, T>,
+    drift: &mut Vec<String>,
+) -> AppResult<()> {
+    for (key, ids) in records {
+        if ids.len() != 1 {
+            drift.push(format!(
+                "duplicate {label} {}:{} count={}",
+                key.0,
+                key.1,
+                ids.len()
+            ));
+        }
+    }
+    for (key, value) in expected {
+        let Some(ids) = records.get(key) else {
+            drift.push(format!("missing {label} {}:{}", key.0, key.1));
+            continue;
+        };
+        let actual = store.get::<T>(ids[0])?;
+        if actual != value {
+            drift.push(format!(
+                "{label} payload differs for {}:{}: actual={actual:?} expected={value:?}",
+                key.0, key.1,
+            ));
+        }
+    }
+    for key in records.keys() {
+        if !expected.contains_key(key) {
+            drift.push(format!("unexpected {label} {}:{}", key.0, key.1));
+        }
+    }
+    Ok(())
+}
+
 pub fn check_drift(store: &BoundStore, expected: &Expected) -> AppResult<Vec<String>> {
     let mut drift = Vec::new();
     if store.store_id().as_bytes() != STORE_ID.as_bytes() {
         drift.push(format!("store_id differs from '{STORE_ID}'"));
     }
-    let actual_schemas: BTreeSet<String> = store.schemas().map(str::to_owned).collect();
-    let expected_schemas: BTreeSet<String> = relation_schemas()
-        .iter()
-        .map(|schema| (*schema).to_owned())
-        .collect();
+    let actual_schemas: BTreeSet<_> = store.schemas().collect();
+    let expected_schemas = BTreeSet::from(relation_schemas());
     if actual_schemas != expected_schemas {
         drift.push(format!(
             "schema set differs: actual={actual_schemas:?} expected={expected_schemas:?}"
@@ -387,65 +418,14 @@ pub fn check_drift(store: &BoundStore, expected: &Expected) -> AppResult<Vec<Str
     }
     let existing = collect_existing(store)?;
 
-    let mut actual_entities: BTreeMap<EntityKey, IndexEntity> = BTreeMap::new();
-    for (key, records) in &existing.entities {
-        if records.len() != 1 {
-            drift.push(format!(
-                "duplicate entity {}:{} count={}",
-                key.0,
-                key.1,
-                records.len()
-            ));
-        }
-        actual_entities.insert(key.clone(), records[0].1.clone());
-    }
-    for (key, entity) in &expected.entities {
-        match actual_entities.get(key) {
-            None => drift.push(format!("missing entity {}:{}", key.0, key.1)),
-            Some(actual) if actual != entity => {
-                drift.push(format!(
-                    "entity payload differs for {}:{}: actual={:?} expected={:?}",
-                    key.0, key.1, actual, entity
-                ));
-            }
-            Some(_) => {}
-        }
-    }
-    for key in actual_entities.keys() {
-        if !expected.entities.contains_key(key) {
-            drift.push(format!("unexpected entity {}:{}", key.0, key.1));
-        }
-    }
-
-    let mut actual_facts: BTreeMap<(String, String), IndexFact> = BTreeMap::new();
-    for (key, records) in &existing.facts {
-        if records.len() != 1 {
-            drift.push(format!(
-                "duplicate fact {}:{} count={}",
-                key.0,
-                key.1,
-                records.len()
-            ));
-        }
-        actual_facts.insert(key.clone(), records[0].1.clone());
-    }
-    for (key, fact) in &expected.facts {
-        match actual_facts.get(key) {
-            None => drift.push(format!("missing fact {}:{}", key.0, key.1)),
-            Some(actual) if actual != fact => {
-                drift.push(format!(
-                    "fact payload differs for {}:{}: actual={:?} expected={:?}",
-                    key.0, key.1, actual, fact
-                ));
-            }
-            Some(_) => {}
-        }
-    }
-    for key in actual_facts.keys() {
-        if !expected.facts.contains_key(key) {
-            drift.push(format!("unexpected fact {}:{}", key.0, key.1));
-        }
-    }
+    check_records(
+        store,
+        "entity",
+        &existing.entities,
+        &expected.entities,
+        &mut drift,
+    )?;
+    check_records(store, "fact", &existing.facts, &expected.facts, &mut drift)?;
 
     for (key, expected_relation) in &expected.direct {
         match existing.direct.get(key) {
@@ -502,7 +482,7 @@ pub fn check_drift(store: &BoundStore, expected: &Expected) -> AppResult<Vec<Str
                     ));
                 }
                 for record in records {
-                    match store.lineage_of(record.id) {
+                    match store.lineage_of(record.edge.relation) {
                         Some(lineage)
                             if lineage.rule() == &rule
                                 && lineage.inputs().len() == 2

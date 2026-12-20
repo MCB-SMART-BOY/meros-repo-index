@@ -44,9 +44,9 @@ checksum = "4566d79b1fa17cb1520b5ec00f8d8865b2121b8e2e27a6ebbac504f45d86eb36"
 
 [[package]]
 name = "meros"
-version = "0.4.1"
+version = "0.4.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1cfec0d6812ebaf28d29e675559412d7344c4e97b8c00519e68cf558343238d3"
+checksum = "47bd5dac725baaf73d7020ba4c150ef348846ac62145430c88eb5d8bb780b7c1"
 dependencies = [
  "libmeros",
  "meros-dag",
@@ -60,7 +60,7 @@ checksum = "8c5964c2a3081b3db994bdcacfff4964078147fb44fa5c7e34ef919e6aabdb03"
 
 [[package]]
 name = "meros-repo-index"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "meros",
  "serde_json",

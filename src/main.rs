@@ -85,18 +85,16 @@ fn run() -> AppResult<()> {
             }
             let state = required_state(&flags)?;
             let repo = repo_path(&flags)?;
-            let registry = model::build_registry()?;
-            let mut store = if state.exists() {
-                let (store, _) = load_state(state)?;
-                store
+            let (mut store, registry) = if state.try_exists()? {
+                load_state(state)?
             } else {
-                BoundStore::new(store_id()?)
+                (BoundStore::new(store_id()?), model::build_registry()?)
             };
             ensure_schema(&mut store)?;
             let expected = scan_repo(&repo)?;
             let stats = apply_expected(&mut store, &expected)?;
-            save_state(state, &store, &registry)?;
             let counts = state_counts(&store)?;
+            save_state(state, &store, &registry)?;
             println!(
                 "updated state={} store={} revision={} changed={} entities={} facts={} relations={} \
                  [+{} ~{} -{} entities; +{} ~{} -{} facts; +{} -{} relations; derived={}]",

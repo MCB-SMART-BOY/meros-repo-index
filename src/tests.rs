@@ -2,11 +2,11 @@ use std::fs;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use meros::{BoundStore, DeriveExt, Provenance};
+use meros::{BoundStore, DeriveExt, Links, ObjectId, Objects, Provenance, Store};
 
 use crate::model::{
-    ENTITY, ExpectedRelation, RelKey, STORE_ID, apply_expected, build_registry, ensure_schema,
-    expected_derived_keys, load_state, save_state, store_id,
+    ENTITY, FACT, IndexEntity, IndexFact, RelKey, STORE_ID, apply_expected, build_registry,
+    ensure_schema, expected_derived_keys, load_state, save_state, store_id,
 };
 use crate::query::{
     check_drift, derived_count, export_json, query_checks, query_coverage, query_entities,
@@ -54,12 +54,18 @@ fn key(kind: &str, name: &str) -> (String, String) {
     (kind.to_owned(), name.to_owned())
 }
 
-fn relation_key(schema: &str, bindings: &[(&str, &(String, String))]) -> RelKey {
-    let bindings: Vec<(String, (String, String))> = bindings
-        .iter()
-        .map(|(role, key)| ((*role).to_owned(), (*key).clone()))
-        .collect();
-    RelKey::new(schema, &bindings)
+fn id_of<T: Eq + Send + Sync + 'static>(store: &Store, objects: Objects<T>, value: &T) -> ObjectId {
+    objects
+        .iter(store)
+        .map(Result::unwrap)
+        .find(|(_, row)| *row == value)
+        .unwrap()
+        .0
+}
+
+fn relation_key(schema: &'static str, bindings: &[(&'static str, &(String, String)); 2]) -> RelKey {
+    let [(from, source), (to, target)] = *bindings;
+    RelKey::new(Links::new(schema, from, to), source.clone(), target.clone())
 }
 
 fn make_fixture(name: &str) -> TempDir {
@@ -296,32 +302,27 @@ fn failed_update_transaction_rolls_back_state() {
     let (mut store, registry, _expected) = fresh_store_with_state(&dir.path);
     let before_revision = store.revision().as_u64();
     let before_bytes = store.export(&registry).unwrap();
-    let before_entities = store.objects_of_type(ENTITY).count();
+    let before_entities = store.objects_of_type(ENTITY.key()).count();
 
     let mut bad = scan_repo(&dir.path).unwrap();
     bad.entities
         .remove(&key("agent_file", ".agents/context/note.md"));
     bad.entities.get_mut(&key("package", "a")).unwrap().path =
         "crates/a/Cargo.toml.updated".to_owned();
-    let bogus_bindings = vec![
-        ("bogus".to_owned(), key("target.test", "spec_a")),
-        ("spec".to_owned(), key("spec", "alpha")),
-    ];
-    let bogus_key = RelKey::new(VALIDATES, &bogus_bindings);
-    bad.direct.insert(
-        bogus_key,
-        ExpectedRelation {
-            provenance: Provenance::Observed,
-            bindings: bogus_bindings,
-        },
-    );
+    bad.add_relation(
+        Links::new(VALIDATES, "bogus", "spec"),
+        &key("target.test", "spec_a"),
+        &key("spec", "alpha"),
+        Provenance::Observed,
+    )
+    .unwrap();
     let error = apply_expected(&mut store, &bad).unwrap_err();
     assert!(
         error.to_string().contains("does not declare role"),
         "{error}"
     );
     assert_eq!(store.revision().as_u64(), before_revision);
-    assert_eq!(store.objects_of_type(ENTITY).count(), before_entities);
+    assert_eq!(store.objects_of_type(ENTITY.key()).count(), before_entities);
     assert_eq!(store.export(&registry).unwrap(), before_bytes);
 }
 
@@ -439,4 +440,323 @@ fn removing_and_restoring_a_dependency_rebuilds_transitive_results() {
     assert_eq!(stats.derived_relations, 1);
     assert!(check_drift(&store, &original).unwrap().is_empty());
     assert_eq!(store.revision().as_u64(), before + 2);
+}
+
+#[test]
+fn repairing_duplicate_keys_keeps_the_first_ids_and_retargets_links() {
+    let dir = make_fixture("duplicate");
+    let (mut store, registry, expected) = fresh_store_with_state(&dir.path);
+    let alpha = &expected.entities[&key("spec", "alpha")];
+    let title = &expected.facts[&key("spec:alpha", "title")];
+    let first = id_of(&store, ENTITY, alpha);
+    let first_fact = id_of(&store, FACT, title);
+    let (relation, test) = crate::model::VALIDATES
+        .sources(&store, first)
+        .unwrap()
+        .next()
+        .unwrap();
+    store.remove(relation.object_id()).unwrap();
+    let duplicate = store.insert(alpha.clone(), Provenance::Observed).unwrap();
+    let duplicate_fact = store.insert(title.clone(), Provenance::Observed).unwrap();
+    crate::model::VALIDATES
+        .insert(&mut store, test, duplicate, Provenance::Observed)
+        .unwrap();
+
+    let bytes = store.export(&registry).unwrap();
+    let mut recovered = BoundStore::recover(&bytes, &store_id().unwrap(), &registry).unwrap();
+    let drift = check_drift(&recovered, &expected).unwrap();
+    assert_eq!(
+        drift,
+        [
+            "duplicate entity spec:alpha count=2",
+            "duplicate fact spec:alpha:title count=2"
+        ]
+    );
+    let stats = apply_expected(&mut recovered, &expected).unwrap();
+    assert_eq!((stats.removed_entities, stats.removed_facts), (1, 1));
+    assert_eq!((stats.removed_relations, stats.inserted_relations), (1, 1));
+    assert_eq!(recovered.get::<IndexFact>(first_fact).unwrap(), title);
+    assert!(!recovered.exists(duplicate_fact));
+    assert!(!recovered.exists(duplicate));
+    assert!(
+        crate::model::VALIDATES
+            .sources(&recovered, first)
+            .unwrap()
+            .map(|(_, object)| object)
+            .eq([test])
+    );
+    assert!(check_drift(&recovered, &expected).unwrap().is_empty());
+    assert!(!apply_expected(&mut recovered, &expected).unwrap().changed());
+}
+
+#[test]
+fn incompatible_role_names_in_recovered_links_are_errors() {
+    let mut store = BoundStore::new(store_id().unwrap());
+    ENTITY.register(&mut store).unwrap();
+    FACT.register(&mut store).unwrap();
+    for links in [
+        crate::model::CONTAINS,
+        Links::new(VALIDATES, "test", "wrong"),
+        crate::model::CHECKED_BY,
+        crate::model::DEPENDS_ON,
+    ] {
+        links
+            .register(&mut store, ENTITY.key(), ENTITY.key())
+            .unwrap();
+    }
+    let dir = make_fixture("wrong-role");
+    let expected = scan_repo(&dir.path).unwrap();
+    let test = store
+        .insert(
+            expected.entities[&key("target.test", "spec_a")].clone(),
+            Provenance::Observed,
+        )
+        .unwrap();
+    let spec = store
+        .insert(
+            expected.entities[&key("spec", "alpha")].clone(),
+            Provenance::Observed,
+        )
+        .unwrap();
+    store
+        .insert_relation(
+            VALIDATES,
+            &[("test", test), ("wrong", spec)],
+            Provenance::Observed,
+        )
+        .unwrap();
+    let registry = build_registry().unwrap();
+    let bytes = store.export(&registry).unwrap();
+    let mut recovered = BoundStore::recover(&bytes, &store_id().unwrap(), &registry).unwrap();
+    let error = query_relations(&recovered, VALIDATES).unwrap_err();
+    assert!(
+        error.to_string().contains("does not declare role 'spec'"),
+        "{error}"
+    );
+    assert!(query_summary(&recovered).is_err());
+    assert!(query_coverage(&recovered).is_err());
+    assert!(export_json(&recovered).is_err());
+    assert!(check_drift(&recovered, &expected).is_err());
+    assert!(apply_expected(&mut recovered, &expected).is_err());
+    assert_eq!(recovered.export(&registry).unwrap(), bytes);
+}
+
+#[test]
+fn recovered_parallel_links_preserve_order_until_update_keeps_the_first() {
+    let dir = make_fixture("parallel");
+    let (mut store, registry, expected) = fresh_store_with_state(&dir.path);
+    let alpha = id_of(&store, ENTITY, &expected.entities[&key("spec", "alpha")]);
+    let (original, test) = crate::model::VALIDATES
+        .sources(&store, alpha)
+        .unwrap()
+        .next()
+        .unwrap();
+    store.remove(original.object_id()).unwrap();
+    let first = store
+        .insert_relation(
+            VALIDATES,
+            &[("spec", alpha), ("test", test)],
+            Provenance::Observed,
+        )
+        .unwrap();
+    let second = crate::model::VALIDATES
+        .insert(&mut store, test, alpha, Provenance::Observed)
+        .unwrap();
+
+    let bytes = store.export(&registry).unwrap();
+    let mut recovered = BoundStore::recover(&bytes, &store_id().unwrap(), &registry).unwrap();
+    let json = export_json(&recovered).unwrap();
+    for (id, first_role) in [(first, "spec"), (second, "test")] {
+        let link = json["relations"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["id"] == id.object_id().as_raw())
+            .unwrap();
+        assert_eq!(link["bindings"][0]["role"], first_role);
+    }
+    assert!(
+        query_coverage(&recovered)
+            .unwrap()
+            .contains("spec alpha — Alpha Spec\n  test spec_a")
+    );
+    let drift = check_drift(&recovered, &expected).unwrap();
+    assert_eq!(drift.len(), 1);
+    assert!(drift[0].starts_with("duplicate relation 'index.validates'"));
+    let stats = apply_expected(&mut recovered, &expected).unwrap();
+    assert_eq!((stats.removed_relations, stats.inserted_relations), (1, 0));
+    assert!(recovered.exists(first.object_id()));
+    assert!(!recovered.exists(second.object_id()));
+    assert!(check_drift(&recovered, &expected).unwrap().is_empty());
+}
+
+#[test]
+fn missing_endpoint_reports_the_business_key_and_rolls_back_writes() {
+    let dir = make_fixture("missing-endpoint");
+    let (mut store, registry, mut expected) = fresh_store_with_state(&dir.path);
+    let before = store.export(&registry).unwrap();
+    expected.entities.remove(&key("spec", "alpha"));
+    expected
+        .facts
+        .get_mut(&key("spec:beta", "title"))
+        .unwrap()
+        .value = "changed".into();
+    let error = apply_expected(&mut store, &expected).unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        "relation 'index.validates' references missing entity spec:alpha"
+    );
+    assert_eq!(store.export(&registry).unwrap(), before);
+}
+
+#[test]
+fn payload_edits_preserve_entity_fact_and_relation_ids() {
+    let dir = make_fixture("payload-update");
+    let (mut store, registry, mut expected) = fresh_store_with_state(&dir.path);
+    let entity = expected.entities.get_mut(&key("spec", "alpha")).unwrap();
+    let fact = expected.facts.get_mut(&key("spec:alpha", "title")).unwrap();
+    let entity_id = id_of(&store, ENTITY, entity);
+    let fact_id = id_of(&store, FACT, fact);
+    let relations = store.relations_of(VALIDATES).unwrap().collect::<Vec<_>>();
+    let revision = store.revision().as_u64();
+    entity.path = "other/alpha.md".into();
+    fact.value = "Revised title".into();
+    let stats = apply_expected(&mut store, &expected).unwrap();
+    assert_eq!((stats.updated_entities, stats.updated_facts), (1, 1));
+    let bytes = store.export(&registry).unwrap();
+    let mut recovered = BoundStore::recover(&bytes, &store_id().unwrap(), &registry).unwrap();
+    assert_eq!(recovered.revision().as_u64(), revision + 1);
+    assert_eq!(
+        recovered.get::<IndexEntity>(entity_id).unwrap(),
+        &expected.entities[&key("spec", "alpha")]
+    );
+    assert_eq!(
+        recovered.get::<IndexFact>(fact_id).unwrap(),
+        &expected.facts[&key("spec:alpha", "title")]
+    );
+    assert!(recovered.relations_of(VALIDATES).unwrap().eq(relations));
+    assert!(
+        query_coverage(&recovered)
+            .unwrap()
+            .contains("spec alpha — Revised title")
+    );
+    assert!(!apply_expected(&mut recovered, &expected).unwrap().changed());
+    assert_eq!(recovered.export(&registry).unwrap(), bytes);
+}
+
+#[test]
+fn extra_schemas_keep_their_original_role_names_and_fallback_labels() {
+    let dir = make_fixture("extra-schema");
+    let (mut store, registry, expected) = fresh_store_with_state(&dir.path);
+    let spec = id_of(&store, ENTITY, &expected.entities[&key("spec", "alpha")]);
+    let fact = id_of(&store, FACT, &expected.facts[&key("spec:alpha", "title")]);
+    let labels = Links::new("custom.label", "item", "label");
+    labels
+        .register_roles(&mut store, ENTITY.role(), FACT.role())
+        .unwrap();
+    labels
+        .insert(&mut store, spec, fact, Provenance::Declared)
+        .unwrap();
+    let bytes = store.export(&registry).unwrap();
+    let recovered = BoundStore::recover(&bytes, &store_id().unwrap(), &registry).unwrap();
+    assert_eq!(
+        query_relations(&recovered, "custom.label").unwrap(),
+        format!(
+            "custom.label item=spec:alpha label=#{} provenance=declared\n",
+            fact.as_raw()
+        )
+    );
+    assert!(query_relations(&recovered, "custom.missing").is_err());
+}
+
+#[test]
+fn index_rejects_incompatible_declarations_even_without_matching_rows() {
+    use crate::model::{self, Expected};
+    use meros::{AlgebraicAnnotation, Multiplicity};
+
+    let mut expected = Expected::default();
+    let a = expected.add_entity("package", "a", "").unwrap();
+    let b = expected.add_entity("package", "b", "").unwrap();
+    let c = expected.add_entity("package", "c", "").unwrap();
+    expected
+        .add_relation(model::DEPENDS_ON, &a, &b, Provenance::Observed)
+        .unwrap();
+    expected
+        .add_relation(model::DEPENDS_ON, &b, &c, Provenance::Observed)
+        .unwrap();
+
+    let dir = temp_dir("incompatible-declarations");
+    let registry = build_registry().unwrap();
+    for (case, affected) in [
+        ("wrong-target", VALIDATES),
+        ("wrong-source", VALIDATES),
+        ("optional", VALIDATES),
+        ("extra-role", VALIDATES),
+        ("no-rule", DEPENDS_ON),
+        ("reversed-rule", DEPENDS_ON),
+        ("extra-rule", VALIDATES),
+    ] {
+        let mut store = BoundStore::new(store_id().unwrap());
+        ENTITY.register(&mut store).unwrap();
+        FACT.register(&mut store).unwrap();
+        for links in model::RELATIONS {
+            if links.schema() != VALIDATES {
+                links
+                    .register_roles(&mut store, ENTITY.role(), ENTITY.role())
+                    .unwrap();
+                continue;
+            }
+            let mut roles = vec![
+                ("test", ENTITY.role(), Multiplicity::ExactlyOne),
+                ("spec", ENTITY.role(), Multiplicity::ExactlyOne),
+            ];
+            match case {
+                "wrong-target" => roles[1].1 = FACT.role(),
+                "wrong-source" => roles[0].1 = FACT.role(),
+                "optional" => roles[1].2 = Multiplicity::AtMostOne,
+                "extra-role" => roles.push(("extra", ENTITY.role(), Multiplicity::ZeroOrMore)),
+                _ => {}
+            }
+            store.register_schema(VALIDATES, roles).unwrap();
+        }
+        if case != "no-rule" {
+            let rule = if case == "reversed-rule" {
+                AlgebraicAnnotation::Transitive {
+                    r_from: "dependency".into(),
+                    r_to: "dependent".into(),
+                }
+            } else {
+                model::transitive_rule()
+            };
+            store.declare_algebra(DEPENDS_ON, rule).unwrap();
+        }
+        if case == "extra-rule" {
+            store
+                .declare_algebra(
+                    VALIDATES,
+                    AlgebraicAnnotation::Transitive {
+                        r_from: "test".into(),
+                        r_to: "spec".into(),
+                    },
+                )
+                .unwrap();
+        }
+
+        let path = dir.path.join(case);
+        save_state(&path, &store, &registry).unwrap();
+        let bytes = fs::read(&path).unwrap();
+        let err = load_state(&path)
+            .err()
+            .unwrap_or_else(|| panic!("accepted {case}"));
+        assert!(err.to_string().contains(affected), "{case}: {err}");
+        assert_eq!(fs::read(&path).unwrap(), bytes);
+        assert!(ensure_schema(&mut store).is_err(), "{case}");
+        assert!(query_summary(&store).is_err(), "{case}");
+        if affected == VALIDATES {
+            assert!(query_coverage(&store).is_err(), "{case}");
+        }
+        assert!(check_drift(&store, &expected).is_err(), "{case}");
+        assert!(apply_expected(&mut store, &expected).is_err(), "{case}");
+        assert_eq!(store.export(&registry).unwrap(), bytes, "{case}");
+    }
 }
