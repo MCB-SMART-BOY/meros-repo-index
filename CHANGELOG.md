@@ -1,5 +1,11 @@
 # 版本记录
 
+## 0.2.3
+
+- 升级到 `meros 0.4.4`，锁定 `libmeros 0.1.1`，沿用 CSR v1 和 JSON v1。
+- 在[源码仓库](README.md#本地开发与复验)新增 `cargo xtask` 开发检查和复验任务。`replay` 可用 `--bin` 指定已构建的程序，用 `--out` 保存四份 CSR 和一份 JSON。
+- [升级前的对照](https://github.com/MCB-SMART-BOY/meros/blob/bbc271bbaad9d87133750f2835d3a5167dcec700/docs/engineering/verification.md#candidates)固定 0.2.2 的产品源码，两组依赖各通过 19 项测试。用 Meros `v0.4.2` 和 `v0.4.3` 复验时，两组的五个输出文件逐字节相同。
+
 ## 0.2.2
 
 - 新增 [`merge`](README.md#合并同一工作区的两份观察)，按业务键合并同一工作区的两份快照，重新推导间接依赖。仅创建新文件，冲突时保留两份原始输入。

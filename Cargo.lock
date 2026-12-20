@@ -32,9 +32,9 @@ checksum = "3bd1574e617a9a6c1f8f8181bd7e841e1f20e4277607ef28945765188d6284d4"
 
 [[package]]
 name = "libmeros"
-version = "0.1.0"
+version = "0.1.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "bba08b54e6e3cec9ed2fbbe6592f47c310f2ff8be62a98bcb7018f2c9cc36e17"
+checksum = "b11d3f878c2fdee598571baafae441b734f647f42abbeeecf0dc46ee079d9f7d"
 
 [[package]]
 name = "memchr"
@@ -44,9 +44,9 @@ checksum = "4566d79b1fa17cb1520b5ec00f8d8865b2121b8e2e27a6ebbac504f45d86eb36"
 
 [[package]]
 name = "meros"
-version = "0.4.3"
+version = "0.4.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3e071dcf204398aaf7a5928b6920ce06b8d9999a4dca0e2944809b4bdaf76a8b"
+checksum = "67b1eabed836b68b9a9f1739f6f21621343a525f771896734dda75815d0e2609"
 dependencies = [
  "libmeros",
  "meros-dag",
@@ -60,7 +60,7 @@ checksum = "8c5964c2a3081b3db994bdcacfff4964078147fb44fa5c7e34ef919e6aabdb03"
 
 [[package]]
 name = "meros-repo-index"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "meros",
  "serde_json",
