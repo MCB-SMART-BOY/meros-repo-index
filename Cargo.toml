@@ -1,0 +1,16 @@
+[workspace]
+
+[package]
+name = "meros-repo-index"
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/MCB-SMART-BOY/meros"
+rust-version = "1.88"
+description = "Persistent repository relation index consumer built on meros-core"
+publish = false
+
+[dependencies]
+meros-core = { version = "0.3.0", path = "../meros/crates/meros-core" }
+serde_json = "1"
+toml = "0.9"
