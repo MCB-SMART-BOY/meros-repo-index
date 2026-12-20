@@ -9,11 +9,9 @@ mod scan;
 use std::env;
 use std::path::PathBuf;
 
-use meros::BoundStore;
-
 use crate::model::{
-    AppResult, STORE_ID, apply_expected, ensure_schema, io_error, load_state, save_state, store_id,
-    write_atomic,
+    AppResult, STORE_ID, apply_expected, io_error, load_state, merge_states, new_state,
+    require_index_schema, save_state, write_atomic,
 };
 use crate::query::{
     check_drift, export_json, query_checks, query_coverage, query_entities, query_relations,
@@ -74,7 +72,7 @@ fn run() -> AppResult<()> {
     let args: Vec<String> = env::args().skip(1).collect();
     let Some(command) = args.first() else {
         return Err(io_error(
-            "usage: meros-repo-index <update|check|query|export-json> ...",
+            "usage: meros-repo-index <update|check|query|export-json|merge> ...",
         ));
     };
     let flags = parse_flags(&args[1..])?;
@@ -85,16 +83,17 @@ fn run() -> AppResult<()> {
             }
             let state = required_state(&flags)?;
             let repo = repo_path(&flags)?;
-            let (mut store, registry) = if state.try_exists()? {
-                load_state(state)?
+            let mut store = if state.try_exists()? {
+                let store = load_state(state)?;
+                require_index_schema(&store)?;
+                store
             } else {
-                (BoundStore::new(store_id()?), model::build_registry()?)
+                new_state()?
             };
-            ensure_schema(&mut store)?;
             let expected = scan_repo(&repo)?;
             let stats = apply_expected(&mut store, &expected)?;
             let counts = state_counts(&store)?;
-            save_state(state, &store, &registry)?;
+            save_state(state, &store)?;
             println!(
                 "updated state={} store={} revision={} changed={} entities={} facts={} relations={} \
                  [+{} ~{} -{} entities; +{} ~{} -{} facts; +{} -{} relations; derived={}]",
@@ -117,13 +116,25 @@ fn run() -> AppResult<()> {
             );
             Ok(())
         }
+        "merge" => {
+            let ([left, right], Some(out), None, None) =
+                (&flags.positional[..], flags.out, flags.repo, flags.state)
+            else {
+                return Err(io_error(
+                    "usage: merge <left.csr> <right.csr> --out <new.csr>",
+                ));
+            };
+            merge_states(left.as_ref(), right.as_ref(), &out)?;
+            println!("merged out={}", out.display());
+            Ok(())
+        }
         "check" => {
             if !flags.positional.is_empty() {
                 return Err(io_error("check accepts no positional arguments"));
             }
             let state = required_state(&flags)?;
             let repo = repo_path(&flags)?;
-            let (store, _) = load_state(state)?;
+            let store = load_state(state)?;
             let expected = scan_repo(&repo)?;
             let drift = check_drift(&store, &expected)?;
             if drift.is_empty() {
@@ -146,7 +157,7 @@ fn run() -> AppResult<()> {
         }
         "query" => {
             let state = required_state(&flags)?;
-            let (store, _) = load_state(state)?;
+            let store = load_state(state)?;
             let Some(kind) = flags.positional.first().map(String::as_str) else {
                 return Err(io_error(
                     "usage: query --state <path> summary|coverage|checks|entities [kind]|relations <schema>",
@@ -180,7 +191,7 @@ fn run() -> AppResult<()> {
                 .out
                 .as_ref()
                 .ok_or_else(|| io_error("missing required --out <path>"))?;
-            let (store, _) = load_state(state)?;
+            let store = load_state(state)?;
             let value = export_json(&store)?;
             let mut bytes = serde_json::to_string_pretty(&value)?.into_bytes();
             bytes.push(b'\n');

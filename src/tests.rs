@@ -5,8 +5,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use meros::{BoundStore, DeriveExt, Links, ObjectId, Objects, Provenance, Store};
 
 use crate::model::{
-    ENTITY, FACT, IndexEntity, IndexFact, RelKey, STORE_ID, apply_expected, build_registry,
-    ensure_schema, expected_derived_keys, load_state, save_state, store_id,
+    ENTITY, FACT, IndexEntity, IndexFact, RelKey, STORE_ID, apply_expected, expected_derived_keys,
+    index_model, load_state, merge_states, new_state, save_state, store_id,
 };
 use crate::query::{
     check_drift, derived_count, export_json, query_checks, query_coverage, query_entities,
@@ -111,16 +111,12 @@ fn make_fixture(name: &str) -> TempDir {
     dir
 }
 
-fn fresh_store_with_state(
-    repo: &std::path::Path,
-) -> (BoundStore, meros::CodecRegistry, crate::model::Expected) {
-    let registry = build_registry().unwrap();
-    let mut store = BoundStore::new(store_id().unwrap());
-    ensure_schema(&mut store).unwrap();
+fn fresh_store_with_state(repo: &std::path::Path) -> (BoundStore, crate::model::Expected) {
+    let mut store = new_state().unwrap();
     let expected = scan_repo(repo).unwrap();
     let stats = apply_expected(&mut store, &expected).unwrap();
     assert!(stats.changed());
-    (store, registry, expected)
+    (store, expected)
 }
 
 #[test]
@@ -245,11 +241,11 @@ fn update_is_idempotent_check_passes_and_derivation_is_annotated_only() {
     let dir = make_fixture("idempotent");
     let state_dir = temp_dir("idempotent-state");
     let state_path = state_dir.path.join("repo-index.csr");
-    let (store, registry, expected) = fresh_store_with_state(&dir.path);
+    let (store, expected) = fresh_store_with_state(&dir.path);
     let revision = store.revision().as_u64();
-    save_state(&state_path, &store, &registry).unwrap();
+    save_state(&state_path, &store).unwrap();
 
-    let (mut recovered, _) = load_state(&state_path).unwrap();
+    let mut recovered = load_state(&state_path).unwrap();
     assert_eq!(recovered.store_id().as_bytes(), STORE_ID.as_bytes());
     assert_eq!(recovered.revision().as_u64(), revision);
     let stats = apply_expected(&mut recovered, &expected).unwrap();
@@ -281,7 +277,7 @@ fn update_is_idempotent_check_passes_and_derivation_is_annotated_only() {
 #[test]
 fn check_detects_drift_after_real_fixture_changes() {
     let dir = make_fixture("drift");
-    let (store, _registry, expected) = fresh_store_with_state(&dir.path);
+    let (store, expected) = fresh_store_with_state(&dir.path);
     assert!(check_drift(&store, &expected).unwrap().is_empty());
 
     write_file(
@@ -299,9 +295,9 @@ fn check_detects_drift_after_real_fixture_changes() {
 #[test]
 fn failed_update_transaction_rolls_back_state() {
     let dir = make_fixture("rollback");
-    let (mut store, registry, _expected) = fresh_store_with_state(&dir.path);
+    let (mut store, _expected) = fresh_store_with_state(&dir.path);
     let before_revision = store.revision().as_u64();
-    let before_bytes = store.export(&registry).unwrap();
+    let before_bytes = index_model().export(&store).unwrap();
     let before_entities = store.objects_of_type(ENTITY.key()).count();
 
     let mut bad = scan_repo(&dir.path).unwrap();
@@ -323,7 +319,7 @@ fn failed_update_transaction_rolls_back_state() {
     );
     assert_eq!(store.revision().as_u64(), before_revision);
     assert_eq!(store.objects_of_type(ENTITY.key()).count(), before_entities);
-    assert_eq!(store.export(&registry).unwrap(), before_bytes);
+    assert_eq!(index_model().export(&store).unwrap(), before_bytes);
 }
 
 #[test]
@@ -331,12 +327,12 @@ fn csr_recovery_queries_and_json_export_are_consistent() {
     let dir = make_fixture("roundtrip");
     let state_dir = temp_dir("roundtrip-state");
     let state_path = state_dir.path.join("repo-index.csr");
-    let (store, registry, expected) = fresh_store_with_state(&dir.path);
-    save_state(&state_path, &store, &registry).unwrap();
+    let (store, expected) = fresh_store_with_state(&dir.path);
+    save_state(&state_path, &store).unwrap();
     let bytes = fs::read(&state_path).unwrap();
-    let (recovered, _) = load_state(&state_path).unwrap();
+    let recovered = load_state(&state_path).unwrap();
     assert!(check_drift(&recovered, &expected).unwrap().is_empty());
-    assert_eq!(store.export(&registry).unwrap(), bytes);
+    assert_eq!(index_model().export(&store).unwrap(), bytes);
 
     let summary = query_summary(&recovered).unwrap();
     assert!(summary.contains("store_id: meros-repo-index-v1"));
@@ -391,7 +387,7 @@ fn csr_recovery_queries_and_json_export_are_consistent() {
 #[test]
 fn updating_a_spec_link_preserves_other_ids_and_resolves_both_query_directions() {
     let dir = make_fixture("link-update");
-    let (mut store, registry, _) = fresh_store_with_state(&dir.path);
+    let (mut store, _) = fresh_store_with_state(&dir.path);
     let unchanged = store.relations_of(CHECKED_BY).unwrap().collect::<Vec<_>>();
     let before = store.revision().as_u64();
 
@@ -403,8 +399,8 @@ fn updating_a_spec_link_preserves_other_ids_and_resolves_both_query_directions()
     let expected = scan_repo(&dir.path).unwrap();
     let stats = apply_expected(&mut store, &expected).unwrap();
     assert_eq!((stats.inserted_relations, stats.removed_relations), (1, 2));
-    let bytes = store.export(&registry).unwrap();
-    let recovered = BoundStore::recover(&bytes, &store_id().unwrap(), &registry).unwrap();
+    let bytes = index_model().export(&store).unwrap();
+    let recovered = index_model().recover(&bytes, &store_id().unwrap()).unwrap();
     assert_eq!(recovered.revision().as_u64(), before + 1);
     assert!(recovered.relations_of(CHECKED_BY).unwrap().eq(unchanged));
     assert!(check_drift(&recovered, &expected).unwrap().is_empty());
@@ -426,7 +422,7 @@ fn updating_a_spec_link_preserves_other_ids_and_resolves_both_query_directions()
 #[test]
 fn removing_and_restoring_a_dependency_rebuilds_transitive_results() {
     let dir = make_fixture("dependency-update");
-    let (mut store, _, original) = fresh_store_with_state(&dir.path);
+    let (mut store, original) = fresh_store_with_state(&dir.path);
     let before = store.revision().as_u64();
     write_file(
         &dir.path.join("crates/b/Cargo.toml"),
@@ -445,7 +441,7 @@ fn removing_and_restoring_a_dependency_rebuilds_transitive_results() {
 #[test]
 fn repairing_duplicate_keys_keeps_the_first_ids_and_retargets_links() {
     let dir = make_fixture("duplicate");
-    let (mut store, registry, expected) = fresh_store_with_state(&dir.path);
+    let (mut store, expected) = fresh_store_with_state(&dir.path);
     let alpha = &expected.entities[&key("spec", "alpha")];
     let title = &expected.facts[&key("spec:alpha", "title")];
     let first = id_of(&store, ENTITY, alpha);
@@ -462,8 +458,8 @@ fn repairing_duplicate_keys_keeps_the_first_ids_and_retargets_links() {
         .insert(&mut store, test, duplicate, Provenance::Observed)
         .unwrap();
 
-    let bytes = store.export(&registry).unwrap();
-    let mut recovered = BoundStore::recover(&bytes, &store_id().unwrap(), &registry).unwrap();
+    let bytes = index_model().export(&store).unwrap();
+    let mut recovered = index_model().recover(&bytes, &store_id().unwrap()).unwrap();
     let drift = check_drift(&recovered, &expected).unwrap();
     assert_eq!(
         drift,
@@ -525,9 +521,10 @@ fn incompatible_role_names_in_recovered_links_are_errors() {
             Provenance::Observed,
         )
         .unwrap();
-    let registry = build_registry().unwrap();
-    let bytes = store.export(&registry).unwrap();
-    let mut recovered = BoundStore::recover(&bytes, &store_id().unwrap(), &registry).unwrap();
+    assert!(index_model().export(&store).is_err());
+    let registry = index_model().registry();
+    let bytes = store.export(registry).unwrap();
+    let mut recovered = BoundStore::recover(&bytes, &store_id().unwrap(), registry).unwrap();
     let error = query_relations(&recovered, VALIDATES).unwrap_err();
     assert!(
         error.to_string().contains("does not declare role 'spec'"),
@@ -538,13 +535,13 @@ fn incompatible_role_names_in_recovered_links_are_errors() {
     assert!(export_json(&recovered).is_err());
     assert!(check_drift(&recovered, &expected).is_err());
     assert!(apply_expected(&mut recovered, &expected).is_err());
-    assert_eq!(recovered.export(&registry).unwrap(), bytes);
+    assert_eq!(recovered.export(registry).unwrap(), bytes);
 }
 
 #[test]
 fn recovered_parallel_links_preserve_order_until_update_keeps_the_first() {
     let dir = make_fixture("parallel");
-    let (mut store, registry, expected) = fresh_store_with_state(&dir.path);
+    let (mut store, expected) = fresh_store_with_state(&dir.path);
     let alpha = id_of(&store, ENTITY, &expected.entities[&key("spec", "alpha")]);
     let (original, test) = crate::model::VALIDATES
         .sources(&store, alpha)
@@ -563,8 +560,8 @@ fn recovered_parallel_links_preserve_order_until_update_keeps_the_first() {
         .insert(&mut store, test, alpha, Provenance::Observed)
         .unwrap();
 
-    let bytes = store.export(&registry).unwrap();
-    let mut recovered = BoundStore::recover(&bytes, &store_id().unwrap(), &registry).unwrap();
+    let bytes = index_model().export(&store).unwrap();
+    let mut recovered = index_model().recover(&bytes, &store_id().unwrap()).unwrap();
     let json = export_json(&recovered).unwrap();
     for (id, first_role) in [(first, "spec"), (second, "test")] {
         let link = json["relations"]
@@ -593,8 +590,8 @@ fn recovered_parallel_links_preserve_order_until_update_keeps_the_first() {
 #[test]
 fn missing_endpoint_reports_the_business_key_and_rolls_back_writes() {
     let dir = make_fixture("missing-endpoint");
-    let (mut store, registry, mut expected) = fresh_store_with_state(&dir.path);
-    let before = store.export(&registry).unwrap();
+    let (mut store, mut expected) = fresh_store_with_state(&dir.path);
+    let before = index_model().export(&store).unwrap();
     expected.entities.remove(&key("spec", "alpha"));
     expected
         .facts
@@ -606,13 +603,13 @@ fn missing_endpoint_reports_the_business_key_and_rolls_back_writes() {
         error.to_string(),
         "relation 'index.validates' references missing entity spec:alpha"
     );
-    assert_eq!(store.export(&registry).unwrap(), before);
+    assert_eq!(index_model().export(&store).unwrap(), before);
 }
 
 #[test]
 fn payload_edits_preserve_entity_fact_and_relation_ids() {
     let dir = make_fixture("payload-update");
-    let (mut store, registry, mut expected) = fresh_store_with_state(&dir.path);
+    let (mut store, mut expected) = fresh_store_with_state(&dir.path);
     let entity = expected.entities.get_mut(&key("spec", "alpha")).unwrap();
     let fact = expected.facts.get_mut(&key("spec:alpha", "title")).unwrap();
     let entity_id = id_of(&store, ENTITY, entity);
@@ -623,8 +620,8 @@ fn payload_edits_preserve_entity_fact_and_relation_ids() {
     fact.value = "Revised title".into();
     let stats = apply_expected(&mut store, &expected).unwrap();
     assert_eq!((stats.updated_entities, stats.updated_facts), (1, 1));
-    let bytes = store.export(&registry).unwrap();
-    let mut recovered = BoundStore::recover(&bytes, &store_id().unwrap(), &registry).unwrap();
+    let bytes = index_model().export(&store).unwrap();
+    let mut recovered = index_model().recover(&bytes, &store_id().unwrap()).unwrap();
     assert_eq!(recovered.revision().as_u64(), revision + 1);
     assert_eq!(
         recovered.get::<IndexEntity>(entity_id).unwrap(),
@@ -641,13 +638,13 @@ fn payload_edits_preserve_entity_fact_and_relation_ids() {
             .contains("spec alpha — Revised title")
     );
     assert!(!apply_expected(&mut recovered, &expected).unwrap().changed());
-    assert_eq!(recovered.export(&registry).unwrap(), bytes);
+    assert_eq!(index_model().export(&recovered).unwrap(), bytes);
 }
 
 #[test]
 fn extra_schemas_keep_their_original_role_names_and_fallback_labels() {
     let dir = make_fixture("extra-schema");
-    let (mut store, registry, expected) = fresh_store_with_state(&dir.path);
+    let (mut store, expected) = fresh_store_with_state(&dir.path);
     let spec = id_of(&store, ENTITY, &expected.entities[&key("spec", "alpha")]);
     let fact = id_of(&store, FACT, &expected.facts[&key("spec:alpha", "title")]);
     let labels = Links::new("custom.label", "item", "label");
@@ -657,8 +654,8 @@ fn extra_schemas_keep_their_original_role_names_and_fallback_labels() {
     labels
         .insert(&mut store, spec, fact, Provenance::Declared)
         .unwrap();
-    let bytes = store.export(&registry).unwrap();
-    let recovered = BoundStore::recover(&bytes, &store_id().unwrap(), &registry).unwrap();
+    let bytes = index_model().export(&store).unwrap();
+    let recovered = index_model().recover(&bytes, &store_id().unwrap()).unwrap();
     assert_eq!(
         query_relations(&recovered, "custom.label").unwrap(),
         format!(
@@ -686,7 +683,7 @@ fn index_rejects_incompatible_declarations_even_without_matching_rows() {
         .unwrap();
 
     let dir = temp_dir("incompatible-declarations");
-    let registry = build_registry().unwrap();
+    let registry = index_model().registry();
     for (case, affected) in [
         ("wrong-target", VALIDATES),
         ("wrong-source", VALIDATES),
@@ -743,20 +740,274 @@ fn index_rejects_incompatible_declarations_even_without_matching_rows() {
         }
 
         let path = dir.path.join(case);
-        save_state(&path, &store, &registry).unwrap();
+        assert!(save_state(&path, &store).is_err());
+        assert!(!path.exists());
+        // Deliberately bypass model validation to simulate an incompatible CSR.
+        fs::write(&path, store.export(registry).unwrap()).unwrap();
         let bytes = fs::read(&path).unwrap();
         let err = load_state(&path)
             .err()
             .unwrap_or_else(|| panic!("accepted {case}"));
         assert!(err.to_string().contains(affected), "{case}: {err}");
         assert_eq!(fs::read(&path).unwrap(), bytes);
-        assert!(ensure_schema(&mut store).is_err(), "{case}");
+        assert!(index_model().validate(&store).is_err(), "{case}");
         assert!(query_summary(&store).is_err(), "{case}");
         if affected == VALIDATES {
             assert!(query_coverage(&store).is_err(), "{case}");
         }
         assert!(check_drift(&store, &expected).is_err(), "{case}");
         assert!(apply_expected(&mut store, &expected).is_err(), "{case}");
-        assert_eq!(store.export(&registry).unwrap(), bytes, "{case}");
+        assert_eq!(store.export(registry).unwrap(), bytes, "{case}");
     }
+}
+
+#[test]
+fn recovery_preserves_local_ids_but_rebuilding_only_preserves_business_keys() {
+    let dir = make_fixture("rebuild");
+    let (store, expected) = fresh_store_with_state(&dir.path);
+    let bytes = index_model().export(&store).unwrap();
+    let recovered = index_model().recover(&bytes, &store_id().unwrap()).unwrap();
+
+    // Force a different allocation order even though the store ID and inputs match.
+    let mut rebuilt = new_state().unwrap();
+    for fact in expected.facts.values().rev() {
+        rebuilt.insert(fact.clone(), Provenance::Observed).unwrap();
+    }
+    for entity in expected.entities.values().rev() {
+        rebuilt
+            .insert(entity.clone(), Provenance::Observed)
+            .unwrap();
+    }
+    let stats = apply_expected(&mut rebuilt, &expected).unwrap();
+    assert_eq!((stats.inserted_entities, stats.inserted_facts), (0, 0));
+    assert!(check_drift(&rebuilt, &expected).unwrap().is_empty());
+    let local = ENTITY.index_by(&store, IndexEntity::key).unwrap();
+    let restored = ENTITY.index_by(&recovered, IndexEntity::key).unwrap();
+    let remapped = ENTITY.index_by(&rebuilt, IndexEntity::key).unwrap();
+    for key in expected.entities.keys() {
+        assert_eq!(restored.id(key), local.id(key));
+        let id = remapped.id(key).unwrap();
+        assert_eq!(
+            rebuilt.get::<IndexEntity>(id).unwrap(),
+            &expected.entities[key]
+        );
+        assert_eq!(remapped.key(id), Some(key));
+    }
+    let first = expected.entities.first_key_value().unwrap().0;
+    let old = local.id(first).unwrap();
+    assert_ne!(remapped.id(first), Some(old));
+    assert!(rebuilt.get::<IndexFact>(old).is_ok());
+    assert_eq!(
+        query_coverage(&recovered).unwrap(),
+        query_coverage(&rebuilt).unwrap()
+    );
+    assert_eq!(
+        query_checks(&recovered).unwrap(),
+        query_checks(&rebuilt).unwrap()
+    );
+}
+
+#[test]
+fn merge_rebinds_dependencies_and_rederives_across_snapshot_boundaries() {
+    let dir = temp_dir("merge");
+    let left = dir.path.join("left.csr");
+    let right = dir.path.join("right.csr");
+    let out = dir.path.join("out.csr");
+    let reversed = dir.path.join("reversed.csr");
+    let full = make_fixture("full");
+    let (fresh, expected) = fresh_store_with_state(&full.path);
+
+    // Each independent scan observes just one half of a -> b -> c.
+    for (path, missing) in [(&left, "b"), (&right, "a")] {
+        let repo = make_fixture("half");
+        let manifest = repo.path.join(format!("crates/{missing}/Cargo.toml"));
+        let text = fs::read_to_string(&manifest).unwrap();
+        write_file(&manifest, text.split_once("[dependencies]").unwrap().0);
+        if path == &left {
+            fs::remove_file(repo.path.join(".agents/context/note.md")).unwrap();
+        } else {
+            fs::remove_file(repo.path.join("specs/beta.md")).unwrap();
+        }
+        let (store, _) = fresh_store_with_state(&repo.path);
+        assert_eq!(derived_count(&store).unwrap(), 0);
+        save_state(path, &store).unwrap();
+    }
+    let a = &expected.entities[&key("package", "a")];
+    assert_ne!(
+        id_of(&load_state(&left).unwrap(), ENTITY, a),
+        id_of(&load_state(&right).unwrap(), ENTITY, a)
+    );
+    let before = [fs::read(&left).unwrap(), fs::read(&right).unwrap()];
+    merge_states(&left, &right, &out).unwrap();
+    merge_states(&right, &left, &reversed).unwrap();
+    let merged = load_state(&out).unwrap();
+    assert!(check_drift(&merged, &expected).unwrap().is_empty());
+    assert_eq!(derived_count(&merged).unwrap(), 1);
+    let bytes = fs::read(&out).unwrap();
+    assert_eq!(bytes, fs::read(&reversed).unwrap());
+    assert_eq!(bytes, index_model().export(&fresh).unwrap());
+    let repeat = dir.path.join("repeat.csr");
+    merge_states(&out, &left, &repeat).unwrap();
+    assert_eq!(fs::read(&repeat).unwrap(), bytes);
+    assert!(merge_states(&left, &right, &left).is_err());
+    let occupied = dir.path.join("occupied");
+    fs::write(&occupied, "prior").unwrap();
+    assert!(merge_states(&left, &right, &occupied).is_err());
+    assert_eq!(fs::read(&occupied).unwrap(), b"prior");
+    let candidate = dir.path.join("safe.csr");
+    let staging = dir
+        .path
+        .join(format!("safe.csr.merge.{}.tmp", std::process::id()));
+    fs::write(&staging, "untouched").unwrap();
+    assert!(merge_states(&left, &right, &candidate).is_err());
+    assert!(!candidate.exists());
+    assert_eq!(fs::read(&staging).unwrap(), b"untouched");
+    assert_eq!(
+        [fs::read(&left).unwrap(), fs::read(&right).unwrap()],
+        before
+    );
+}
+
+#[test]
+fn merge_refuses_conflicting_observations_without_creating_output() {
+    let dir = temp_dir("conflict");
+    let repo = make_fixture("source");
+    let left = dir.path.join("left.csr");
+    let right = dir.path.join("right.csr");
+    let out = dir.path.join("out.csr");
+    let (base, _) = fresh_store_with_state(&repo.path);
+    save_state(&left, &base).unwrap();
+
+    for (case, message) in [
+        ("entity", "conflicting entity payload for spec:alpha"),
+        ("fact", "conflicting fact payload for spec:alpha:title"),
+        ("provenance", "conflicting provenance"),
+    ] {
+        let mut expected = scan_repo(&repo.path).unwrap();
+        match case {
+            "entity" => {
+                expected
+                    .entities
+                    .get_mut(&key("spec", "alpha"))
+                    .unwrap()
+                    .path = "new.md".into()
+            }
+            "fact" => {
+                expected
+                    .facts
+                    .get_mut(&key("spec:alpha", "title"))
+                    .unwrap()
+                    .value = "new".into()
+            }
+            _ => expected.direct.values_mut().next().unwrap().provenance = Provenance::Declared,
+        }
+        let mut other = new_state().unwrap();
+        apply_expected(&mut other, &expected).unwrap();
+        save_state(&right, &other).unwrap();
+        let before = [fs::read(&left).unwrap(), fs::read(&right).unwrap()];
+        for (a, b) in [(&left, &right), (&right, &left)] {
+            let error = merge_states(a, b, &out).unwrap_err();
+            assert!(error.to_string().contains(message), "{case}: {error}");
+            assert!(!out.exists());
+        }
+        assert_eq!(
+            [fs::read(&left).unwrap(), fs::read(&right).unwrap()],
+            before
+        );
+    }
+}
+
+#[test]
+fn merge_rejects_ambiguous_keys_and_objects_it_cannot_preserve() {
+    let repo = make_fixture("ambiguous");
+    let dir = temp_dir("inputs");
+    let left = dir.path.join("base.csr");
+    let right = dir.path.join("other.csr");
+    let out = dir.path.join("out.csr");
+    let (base, expected) = fresh_store_with_state(&repo.path);
+    save_state(&left, &base).unwrap();
+
+    for (case, message) in [
+        ("entity", "share a business key"),
+        ("fact", "share a business key"),
+        ("parallel", "conflicting provenance"),
+        ("scope", "containing scopes"),
+        ("extension", "unexpected schema set"),
+    ] {
+        let mut other = load_state(&left).unwrap();
+        match case {
+            "entity" => {
+                let alpha = &expected.entities[&key("spec", "alpha")];
+                other.insert(alpha.clone(), Provenance::Observed).unwrap();
+            }
+            "fact" => {
+                let title = &expected.facts[&key("spec:alpha", "title")];
+                other.insert(title.clone(), Provenance::Observed).unwrap();
+            }
+            "parallel" => {
+                let links = crate::model::VALIDATES;
+                let row = links.strict_edges(&other).unwrap()[0];
+                let source = match other.provenance_of(row.relation).unwrap() {
+                    Provenance::Observed => Provenance::Declared,
+                    _ => Provenance::Observed,
+                };
+                links
+                    .insert(&mut other, row.source, row.target, source)
+                    .unwrap();
+            }
+            "scope" => {
+                other.create_scope([], Provenance::Declared).unwrap();
+            }
+            _ => {
+                Links::new("custom.label", "item", "label")
+                    .register_roles(&mut other, ENTITY.role(), FACT.role())
+                    .unwrap();
+            }
+        }
+        save_state(&right, &other).unwrap();
+        let error = merge_states(&left, &right, &out).unwrap_err();
+        assert!(error.to_string().contains(message), "{case}: {error}");
+        assert!(!out.exists());
+    }
+}
+
+#[test]
+fn merge_prefers_a_direct_dependency_over_a_previous_derivation() {
+    let repo = make_fixture("direct");
+    let dir = temp_dir("lineage");
+    let left = dir.path.join("left.csr");
+    let right = dir.path.join("right.csr");
+    let out = dir.path.join("merged.csr");
+    let (store, mut expected) = fresh_store_with_state(&repo.path);
+    save_state(&left, &store).unwrap();
+    assert_eq!(derived_count(&store).unwrap(), 1);
+
+    let a = key("package", "a");
+    let c = key("package", "c");
+    let mut direct = new_state().unwrap();
+    // Reverse both object allocation and role order, and repeat the observation.
+    let to = direct
+        .insert(expected.entities[&c].clone(), Provenance::Observed)
+        .unwrap();
+    let from = direct
+        .insert(expected.entities[&a].clone(), Provenance::Observed)
+        .unwrap();
+    for _ in 0..2 {
+        direct
+            .insert_relation(
+                DEPENDS_ON,
+                &[("dependency", to), ("dependent", from)],
+                Provenance::Observed,
+            )
+            .unwrap();
+    }
+    save_state(&right, &direct).unwrap();
+
+    merge_states(&left, &right, &out).unwrap();
+    let merged = load_state(&out).unwrap();
+    expected
+        .add_relation(crate::model::DEPENDS_ON, &a, &c, Provenance::Observed)
+        .unwrap();
+    assert_eq!(derived_count(&merged).unwrap(), 0);
+    assert!(check_drift(&merged, &expected).unwrap().is_empty());
 }

@@ -3,14 +3,14 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::error::Error;
 use std::fs;
-use std::io;
+use std::io::{self, Write};
 use std::path::Path;
+use std::sync::LazyLock;
 
 use meros::relations::Edge;
 use meros::{
-    AlgebraicAnnotation, BoundStore, CodecError, CodecRegistry, DeriveTransactionExt, Links,
-    MerosError, Multiplicity, ObjectId, ObjectMap, Objects, Provenance, RoleTarget, Store, StoreId,
-    Transaction, commit, put,
+    AlgebraicAnnotation, BoundStore, CodecError, DeriveTransactionExt, Links, MerosError, Model,
+    ObjectId, ObjectMap, ObjectRead, Objects, Provenance, Store, StoreId, Transaction, commit, put,
 };
 
 pub const STORE_ID: &str = "meros-repo-index-v1";
@@ -52,8 +52,14 @@ pub struct IndexFact {
 }
 
 impl IndexEntity {
-    fn key(&self) -> EntityKey {
+    pub fn key(&self) -> EntityKey {
         (self.kind.clone(), self.name.clone())
+    }
+}
+
+impl IndexFact {
+    fn key(&self) -> FactKey {
+        (self.subject.clone(), self.kind.clone())
     }
 }
 
@@ -116,84 +122,41 @@ fn decode_fact(bytes: &[u8]) -> Result<IndexFact, CodecError> {
     })
 }
 
-pub fn build_registry() -> Result<CodecRegistry, CodecError> {
-    let mut registry = CodecRegistry::new();
-    ENTITY.register_codec(&mut registry, 1, encode_entity, decode_entity)?;
-    FACT.register_codec(&mut registry, 1, encode_fact, decode_fact)?;
-    Ok(registry)
-}
-
-// CSR verifies each row against its own schema. Also require the index's
-// declarations, including rules that may not have produced any rows yet.
-fn validate_link(store: &Store, links: Links<'_>) -> AppResult<()> {
-    let name = links.schema();
-    let schema = store
-        .schema(name)
-        .ok_or_else(|| MerosError::SchemaNotFound(name.into()))?;
-    let roles = schema.roles();
-    if roles.len() != 2 {
-        return Err(io_error(format!(
-            "schema '{name}' must declare exactly two roles"
-        )));
-    }
-    for role in [links.source_role(), links.target_role()] {
-        let spec = roles
-            .iter()
-            .find(|spec| spec.name() == role)
-            .ok_or_else(|| MerosError::UnknownRole {
-                schema: name.into(),
-                role: role.into(),
-            })?;
-        if spec.multiplicity() != Multiplicity::ExactlyOne
-            || !matches!(spec.target(), RoleTarget::Data(key) if key.as_str() == ENTITY.key())
-        {
-            return Err(io_error(format!(
-                "schema '{name}' role '{role}' must bind exactly one '{}'",
-                ENTITY.key()
-            )));
+// One immutable model for every fresh, recovered and merged Store.
+// Keep v1 declaration order and annotate only package dependencies.
+pub fn index_model() -> &'static Model<BoundStore> {
+    static MODEL: LazyLock<Model<BoundStore>> = LazyLock::new(|| {
+        let mut model = Model::new()
+            .codec(ENTITY, 1, encode_entity, decode_entity)
+            .expect("valid static entity codec")
+            .codec(FACT, 1, encode_fact, decode_fact)
+            .expect("valid static fact codec");
+        for links in RELATIONS {
+            model = if links.schema() == DEPENDS_ON.schema() {
+                model.transitive(links, ENTITY.role(), ENTITY.role())
+            } else {
+                model.links(links, ENTITY.role(), ENTITY.role())
+            };
         }
-    }
-    let rule = (name == DEPENDS_ON.schema()).then(transitive_rule);
-    if schema.algebra() != rule.as_ref() {
-        return Err(io_error(format!(
-            "schema '{name}' has incompatible algebra: expected {rule:?}, found {:?}",
-            schema.algebra()
-        )));
-    }
-    Ok(())
-}
-
-fn validate_schema(store: &Store) -> AppResult<()> {
-    for links in RELATIONS {
-        validate_link(store, links)?;
-    }
-    Ok(())
+        model
+    });
+    &MODEL
 }
 
 pub fn index_edges(store: &Store, links: Links<'_>) -> AppResult<Vec<Edge>> {
-    validate_link(store, links)?;
+    index_model().validate_link(store, links)?;
     Ok(links.strict_edges(store)?)
 }
 
-pub fn ensure_schema(store: &mut BoundStore) -> AppResult<()> {
+// Extra schemas remain queryable. A writer cannot safely reconcile them.
+pub fn require_index_schema(store: &Store) -> AppResult<()> {
     let actual: BTreeSet<_> = store.schemas().collect();
-    if !actual.is_empty() {
-        let expected = BTreeSet::from(relation_schemas());
-        if actual != expected {
-            return Err(io_error(format!(
-                "state has unexpected schema set: {actual:?} != {expected:?}"
-            )));
-        }
-        return validate_schema(store);
+    let expected = BTreeSet::from(relation_schemas());
+    if actual != expected {
+        return Err(io_error(format!(
+            "state has unexpected schema set: {actual:?} != {expected:?}"
+        )));
     }
-    // Registration before the data transaction: type/schema declarations are
-    // immutable once created and are preserved by CSR recovery.
-    ENTITY.register(store)?;
-    FACT.register(store)?;
-    for links in RELATIONS {
-        links.register_roles(store, ENTITY.role(), ENTITY.role())?;
-    }
-    store.declare_algebra(DEPENDS_ON.schema(), transitive_rule())?;
     Ok(())
 }
 
@@ -201,14 +164,14 @@ pub fn store_id() -> Result<StoreId, CodecError> {
     StoreId::new(STORE_ID)
 }
 
-pub fn load_state(path: &Path) -> AppResult<(BoundStore, CodecRegistry)> {
-    let registry = build_registry()?;
+pub fn new_state() -> AppResult<BoundStore> {
+    Ok(index_model().bound(store_id()?)?)
+}
+
+pub fn load_state(path: &Path) -> AppResult<BoundStore> {
     let bytes = fs::read(path)
         .map_err(|error| io_error(format!("cannot read state '{}': {error}", path.display())))?;
-    let id = store_id()?;
-    let store = BoundStore::recover(&bytes, &id, &registry)?;
-    validate_schema(&store)?;
-    Ok((store, registry))
+    Ok(index_model().recover(&bytes, &store_id()?)?)
 }
 
 pub fn write_atomic(path: &Path, bytes: &[u8]) -> AppResult<()> {
@@ -228,8 +191,8 @@ pub fn write_atomic(path: &Path, bytes: &[u8]) -> AppResult<()> {
     Ok(())
 }
 
-pub fn save_state(path: &Path, store: &BoundStore, registry: &CodecRegistry) -> AppResult<()> {
-    let bytes = store.export(registry)?;
+pub fn save_state(path: &Path, store: &BoundStore) -> AppResult<()> {
+    let bytes = index_model().export(store)?;
     write_atomic(path, &bytes)
 }
 
@@ -339,7 +302,8 @@ impl Expected {
         if let Some(previous) = self.direct.get(&key) {
             if previous.provenance != provenance {
                 return Err(io_error(format!(
-                    "relation '{schema}' has conflicting provenance"
+                    "relation '{schema}' from {}:{} to {}:{} has conflicting provenance",
+                    source.0, source.1, target.0, target.1
                 )));
             }
             return Ok(());
@@ -348,6 +312,79 @@ impl Expected {
             .insert(key, ExpectedRelation { provenance, links });
         Ok(())
     }
+}
+
+// Combine observations of the same workspace. Resolve IDs in each source
+// independently, including when the two files share the same v1 StoreId.
+fn include_observations(expected: &mut Expected, store: &Store) -> AppResult<()> {
+    require_index_schema(store)?;
+    if store.object_ids().into_iter().any(|id| store.is_scope(id)) {
+        return Err(io_error(
+            "cannot merge a repository index containing scopes",
+        ));
+    }
+    // Duplicates inside a single source are ambiguous. Fix them with update
+    // on that source before combining snapshots.
+    let entities = ENTITY.index_by(store, IndexEntity::key)?;
+    FACT.index_by(store, IndexFact::key)?;
+    for row in ENTITY.iter(store) {
+        let (id, entity) = row?;
+        if store.provenance_of(id) != Some(Provenance::Observed) {
+            return Err(io_error("cannot merge an unobserved entity"));
+        }
+        expected.add_entity(&entity.kind, &entity.name, &entity.path)?;
+    }
+    for row in FACT.iter(store) {
+        let (id, fact) = row?;
+        if store.provenance_of(id) != Some(Provenance::Observed) {
+            return Err(io_error("cannot merge an unobserved fact"));
+        }
+        expected.add_fact(&fact.subject, &fact.kind, &fact.value)?;
+    }
+    let key = |id| entities.key(id).ok_or(MerosError::NotFound(id));
+    for links in RELATIONS {
+        for edge in index_edges(store, links)? {
+            let id = edge.relation;
+            let provenance = store.provenance_of(id).ok_or(MerosError::NotFound(id))?;
+            if provenance == Provenance::Derived {
+                if links.schema() != DEPENDS_ON.schema() || store.lineage_of(id).is_none() {
+                    return Err(io_error("invalid derived dependency in source"));
+                }
+                // The union may have additional paths or direct evidence.
+                continue;
+            }
+            // This index merges a set of observations. Repeated identical
+            // direct rows agree, differing provenance is a conflict.
+            expected.add_relation(links, key(edge.source)?, key(edge.target)?, provenance)?;
+        }
+    }
+    Ok(())
+}
+
+pub fn merge_states(left: &Path, right: &Path, out: &Path) -> AppResult<()> {
+    let mut expected = Expected::default();
+    for path in [left, right] {
+        let source = load_state(path)?;
+        include_observations(&mut expected, &source)
+            .map_err(|error| io_error(format!("cannot merge '{}': {error}", path.display())))?;
+    }
+    let mut merged = new_state()?;
+    apply_expected(&mut merged, &expected)?;
+    let bytes = index_model().export(&merged)?;
+    // Publish a complete sibling without ever replacing an input, even if
+    // another process claims the output name while we write.
+    let name = out
+        .file_name()
+        .ok_or_else(|| io_error("invalid merge output path"))?;
+    let mut temp_name = name.to_os_string();
+    temp_name.push(format!(".merge.{}.tmp", std::process::id()));
+    let temp = out.with_file_name(temp_name);
+    let mut file = fs::File::create_new(&temp)?;
+    let written = file.write_all(&bytes).and_then(|()| file.sync_all());
+    drop(file);
+    let published = written.and_then(|()| fs::hard_link(&temp, out));
+    let _ = fs::remove_file(&temp);
+    published.map_err(|e| io_error(format!("cannot create '{}': {e}", out.display())))
 }
 
 pub fn transitive_rule() -> AlgebraicAnnotation {
@@ -421,7 +458,7 @@ pub fn collect_existing(store: &Store) -> AppResult<ExistingState> {
     }
     for row in FACT.iter(store) {
         let (id, fact) = row?;
-        let key = (fact.subject.clone(), fact.kind.clone());
+        let key = fact.key();
         state.facts.entry(key).or_default().push(id);
     }
     for links in RELATIONS {
