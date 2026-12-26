@@ -4,6 +4,20 @@ use std::io::{Error, Result};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
+const PRODUCT: &str = "meros-repo-index";
+
+fn workspace_root() -> &'static Path {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .expect("xtask is a member of the repository workspace")
+}
+
+fn cargo(args: &[&str]) -> Result<()> {
+    run(Command::new("cargo")
+        .current_dir(workspace_root())
+        .args(args))
+}
+
 const HELP: &str = "cargo xtask <task>
   quick          check formatting, Clippy, tests and smoke
   ci             run quick and package the crate
@@ -30,17 +44,18 @@ fn dispatch() -> Result<()> {
         ["quick"] => quick(),
         ["ci"] => {
             quick()?;
-            run(Command::new("cargo").args(["package", "--locked"]))
+            cargo(&["package", "--package", PRODUCT, "--locked"])
         }
         ["release-check"] => {
             let status = Command::new("git")
+                .current_dir(workspace_root())
                 .args(["status", "--porcelain", "--untracked-files=normal"])
                 .output()?;
             if !status.status.success() || !status.stdout.is_empty() {
                 return Err(Error::other("release-check requires a clean Git tree"));
             }
             quick()?;
-            run(Command::new("cargo").args(["publish", "--dry-run", "--locked"]))
+            cargo(&["publish", "--package", PRODUCT, "--dry-run", "--locked"])
         }
         ["smoke"] => replay(None, &[]),
         [
@@ -68,19 +83,17 @@ fn run(cmd: &mut Command) -> Result<()> {
 }
 
 fn quick() -> Result<()> {
-    for dir in [".", "xtask"] {
-        let cargo = |args: &[&str]| run(Command::new("cargo").current_dir(dir).args(args));
-        cargo(&["fmt", "--check"])?;
-        cargo(&[
-            "clippy",
-            "--locked",
-            "--all-targets",
-            "--",
-            "-D",
-            "warnings",
-        ])?;
-        cargo(&["test", "--locked"])?;
-    }
+    cargo(&["fmt", "--all", "--check"])?;
+    cargo(&[
+        "clippy",
+        "--workspace",
+        "--locked",
+        "--all-targets",
+        "--",
+        "-D",
+        "warnings",
+    ])?;
+    cargo(&["test", "--workspace", "--locked"])?;
     replay(None, &[])
 }
 
@@ -219,14 +232,21 @@ fn check_pair(
     prepare: impl Fn(&Path, bool) -> Result<()>,
 ) -> Result<()> {
     // Keep every CLI input and output relative to the disposable directory.
-    let manifest = env::current_dir()?.join("Cargo.toml");
+    let manifest = workspace_root().join("Cargo.toml");
     let cli = |args: &[&str]| {
         let mut command = match binary {
             Some(file) => Command::new(file),
             None => {
                 let mut cargo = Command::new("cargo");
                 cargo
-                    .args(["run", "--quiet", "--locked", "--manifest-path"])
+                    .args([
+                        "run",
+                        "--quiet",
+                        "--locked",
+                        "--package",
+                        PRODUCT,
+                        "--manifest-path",
+                    ])
                     .arg(&manifest)
                     .arg("--");
                 cargo

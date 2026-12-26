@@ -6,7 +6,7 @@
 
 ## 用 Meros 仓库试一次
 
-准备稳定版 Rust、Cargo 和 Git。在一个空目录运行以下命令。示例固定 Meros 源码版本，便于复核结果。若从本仓库源码安装，先在仓库根目录运行 `cargo install --path . --locked`，再从下面的 `git clone` 开始。
+准备最新 stable 通道的 Rust、Cargo 和 Git。在一个空目录运行以下命令。示例固定 Meros 源码版本，便于复核结果。若从本仓库源码安装，先在仓库根目录运行 `cargo install --path . --locked`，再从下面的 `git clone` 开始。
 
 ```sh
 cargo install meros-repo-index --version '=0.2.4' --locked
@@ -106,14 +106,16 @@ meros-repo-index query --state upgrade.csr checks
 
 ## 本地开发与复验
 
-在本仓库根目录运行 `cargo xtask help` 查看任务。开发工具有独立的清单和锁文件，只使用 Rust 标准库。
+仓库通过 [rust-toolchain.toml](rust-toolchain.toml) 选择 Rust 的 `stable` 通道，使用 rustfmt 和 Clippy。使用 rustup 时可先运行 `rustup update stable` 更新到最新稳定版。[CI](.github/workflows/ci.yml) 安装 stable 及这两个组件，执行 `cargo +stable xtask ci`。
+
+[根工作区](Cargo.toml) 包含命令行工具和只使用标准库的 [xtask](xtask/Cargo.toml)，共享 Rust 2024 edition 和根目录的 `Cargo.lock`。默认成员是 `meros-repo-index`，`cargo build --locked` 构建产品，`cargo test --workspace --locked` 测试两个成员。xtask 随源码维护，关闭独立发布。运行 `cargo xtask help` 查看工程任务。
 
 | 命令 | 检查内容 |
 | --- | --- |
 | `cargo xtask smoke` | 用两个临时样本运行下文的 CLI 复验，无需另一个仓库 |
-| `cargo xtask quick` | 检查主包和 xtask 的格式，运行 Clippy、测试和 `smoke` |
-| `cargo xtask ci` | 在 `quick` 通过后运行 `cargo package --locked`，与 GitHub Actions 一致 |
-| `cargo xtask release-check` | 要求 Git 工作树干净，运行 `quick`，再由 `cargo publish --dry-run --locked` 打包并编译验证，不会上传 |
+| `cargo xtask quick` | 检查整个工作区的格式，对所有目标运行 Clippy，再运行工作区测试和 `smoke` |
+| `cargo xtask ci` | 在 `quick` 通过后运行 `cargo package --package meros-repo-index --locked`，与 GitHub Actions 一致 |
+| `cargo xtask release-check` | 要求 Git 工作树干净，运行 `quick`，再由 `cargo publish --package meros-repo-index --dry-run --locked` 打包并编译验证，不会上传 |
 
 要复验真实的版本升级，请准备 Git、tar 和包含这两个标签的本地 Meros 仓库，按实际位置调整 `--repo`。
 
@@ -135,7 +137,7 @@ cargo xtask replay --repo ../meros --before v0.4.2 --after v0.4.3 \
   --bin target/debug/meros-repo-index --out target/replay-baseline
 ```
 
-指定程序找不到或执行失败时，命令返回错误。省略 `--bin` 时仍由 `cargo run --locked` 运行当前项目。复验通过后，`--out` 在已有的父目录下新建结果目录，拒绝覆盖原目录。目录中包含两次独立建档的 `before.csr` 和 `after.csr`、增量更新的 `updated.csr`、合并结果 `merged.csr` 和 `merged.json`。用相同的提交复验候选程序时另选输出目录，两次命令都成功后按同名文件逐字节对比。
+指定程序找不到或执行失败时，命令返回错误。省略 `--bin` 时由 `cargo run --package meros-repo-index --locked` 运行产品。复验通过后，`--out` 在已有的父目录下新建结果目录，拒绝覆盖原目录。目录中包含两次独立建档的 `before.csr` 和 `after.csr`、增量更新的 `updated.csr`、合并结果 `merged.csr` 和 `merged.json`。用相同的提交复验候选程序时另选输出目录，两次命令都成功后按同名文件逐字节对比。
 
 0.2.4 的实测输入从 Meros `v0.4.2` 切换到 `v0.4.3` 时，实体从 234 个增至 237 个，关系从 114 条增至 117 条，事实保持 14 条。旧版的依赖对照结果见[版本记录](CHANGELOG.md#023)。
 

@@ -1,11 +1,19 @@
 [workspace]
+members = ["xtask"]
+default-members = ["."]
+resolver = "3"
+
+[workspace.package]
+edition = "2024"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/MCB-SMART-BOY/meros-repo-index"
 
 [package]
 name = "meros-repo-index"
 version = "0.2.4"
-edition = "2024"
-license = "MIT OR Apache-2.0"
-repository = "https://github.com/MCB-SMART-BOY/meros-repo-index"
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
 readme = "README.md"
 description = "Index Rust workspace dependencies, documents, tests and verification links in a local Meros store"
 categories = ["command-line-utilities", "development-tools"]
