@@ -161,9 +161,14 @@ fn sample(path: &Path, first: bool) -> Result<()> {
         format!("[workspace]\n[package]\nname='sample'\nversion='{version}'\nedition='2024'\n"),
     )?;
     fs::write(path.join("src/lib.rs"), "")?;
+    let spec = if first { "previous" } else { "current" };
+    fs::create_dir(path.join("tests"))?;
+    fs::create_dir(path.join("specs"))?;
+    fs::write(path.join(format!("specs/{spec}.md")), format!("# {spec}"))?;
+    fs::write(path.join("tests/trace.rs"), format!("// specs/{spec}.md"))?;
     fs::write(
         path.join("xtask/tasks.toml"),
-        "[tasks.unit]\nargv=['cargo','test','--lib']\n",
+        "[tasks.unit]\nargv=['cargo','test','--lib','--test','trace']\n",
     )
 }
 
@@ -189,6 +194,23 @@ fn extract(repo: &str, revision: &str, path: &Path) -> Result<()> {
         .args(["archive", "--format=tar", commit.trim()])
         .stdout(fs::File::create(&tar)?))?;
     run(Command::new("tar").current_dir(path).arg("-xf").arg(tar))
+}
+
+// A successful incremental update retains local entity IDs. The path and
+// business key following each ID must still agree with a fresh checkout.
+fn query_rows<'a>(kind: &str, text: &'a str) -> Result<Vec<&'a str>> {
+    text.lines()
+        .map(|line| match kind {
+            "entities" if line != "(no entities)" => {
+                let Some((id, row)) = line.split_once('\t') else {
+                    return Err(Error::other("missing entity ID"));
+                };
+                id.parse::<u64>().map_err(Error::other)?;
+                Ok(row)
+            }
+            _ => Ok(line),
+        })
+        .collect()
 }
 
 fn check_pair(
@@ -243,19 +265,65 @@ fn check_pair(
     }
     println!("expected conflict: {}", message.trim());
 
-    fs::write(dir.join("updated.csr"), before)?;
+    fs::write(dir.join("updated.csr"), &before)?;
     update("after", "updated.csr")?;
-    index(&["merge", "updated.csr", "after.csr", "--out", "merged.csr"])?;
+    let updated = fs::read(dir.join("updated.csr"))?;
+    index(&["update", "--repo", "after", "--state", "updated.csr"])?;
+    if updated != fs::read(dir.join("updated.csr"))? {
+        return Err(Error::other("unchanged update rewrote the CSR contents"));
+    }
+
+    // Merging with a fresh index alone could mask an omitted observation.
+    // Rebuild from the incremental result alone before combining the two.
+    index(&["export-json", "--state", "after.csr", "--out", "after.json"])?;
+    let json = fs::read(dir.join("after.json"))?;
+    for (left, right, name) in [
+        ("updated.csr", "updated.csr", "canonical"),
+        ("updated.csr", "after.csr", "merged"),
+        ("after.csr", "updated.csr", "reverse"),
+    ] {
+        let state = format!("{name}.csr");
+        let out = format!("{name}.json");
+        index(&["merge", left, right, "--out", &state])?;
+        index(&["export-json", "--state", &state, "--out", &out])?;
+        if fs::read(dir.join(&state))? != after || fs::read(dir.join(&out))? != json {
+            return Err(Error::other(format!(
+                "{name} CSR or JSON differs from fresh rebuild"
+            )));
+        }
+    }
     index(&["check", "--repo", "after", "--state", "merged.csr"])?;
-    for (state, json) in [("after.csr", "after.json"), ("merged.csr", "merged.json")] {
-        index(&["export-json", "--state", state, "--out", json])?;
+    for kind in ["coverage", "checks", "entities"] {
+        let query = |state: &str| -> Result<String> {
+            let output = cli(&["query", "--state", state, kind]).output()?;
+            if !output.status.success() {
+                return Err(Error::other(format!(
+                    "query {kind} on {state} failed: {}",
+                    String::from_utf8_lossy(&output.stderr)
+                )));
+            }
+            String::from_utf8(output.stdout).map_err(Error::other)
+        };
+        let fresh = query("after.csr")?;
+        let incremental = query("updated.csr")?;
+        if query("merged.csr")? != fresh
+            || query_rows(kind, &incremental)? != query_rows(kind, &fresh)?
+        {
+            return Err(Error::other(format!("{kind} differs from fresh rebuild")));
+        }
     }
-    if fs::read(dir.join("merged.csr"))? != after
-        || fs::read(dir.join("merged.json"))? != fs::read(dir.join("after.json"))?
-    {
-        return Err(Error::other("merged index differs from fresh rebuild"));
+    for (name, bytes) in [
+        ("before.csr", before),
+        ("after.csr", after),
+        ("updated.csr", updated),
+    ] {
+        if fs::read(dir.join(name))? != bytes {
+            return Err(Error::other(format!("replay modified {name}")));
+        }
     }
-    println!("merged CSR and JSON match fresh rebuild");
+    println!(
+        "canonical and merged CSR, JSON, coverage, checks and entity paths match fresh rebuild"
+    );
     Ok(())
 }
 
@@ -285,6 +353,20 @@ mod tests {
         ] {
             assert!(parse_options(args).is_err(), "{args:?}");
         }
+        Ok(())
+    }
+
+    #[test]
+    fn query_comparison_ignores_only_local_entity_ids() -> Result<()> {
+        let fresh = query_rows("entities", "1\tspec\tx\tspecs/x.md\n")?;
+        assert_eq!(fresh, query_rows("entities", "20\tspec\tx\tspecs/x.md\n")?);
+        assert_ne!(fresh, query_rows("entities", "20\tspec\tx\tspecs/y.md\n")?);
+        assert!(query_rows("entities", "bad\tspec\tx").is_err());
+        assert_eq!(
+            query_rows("entities", "(no entities)\n")?,
+            ["(no entities)"]
+        );
+        assert_eq!(query_rows("checks", "1\tcheck")?, ["1\tcheck"]);
         Ok(())
     }
 

@@ -3,6 +3,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -28,14 +29,6 @@ struct RawPackage {
     dir: String,
     dependencies: BTreeSet<String>,
     targets: Vec<RawTarget>,
-}
-
-#[derive(Default)]
-struct TargetIndex {
-    tests: BTreeMap<String, EntityKey>,
-    examples: BTreeMap<String, EntityKey>,
-    libs_by_package: BTreeMap<String, EntityKey>,
-    all_libs: Vec<EntityKey>,
 }
 
 fn relative_path(repo: &Path, path: &Path) -> AppResult<String> {
@@ -165,7 +158,7 @@ fn load_metadata(repo: &Path) -> AppResult<Vec<RawPackage>> {
 }
 
 fn list_files(repo: &Path) -> AppResult<Vec<String>> {
-    if let Ok(output) = Command::new("git")
+    let git = Command::new("git")
         .arg("-C")
         .arg(repo)
         .args([
@@ -175,10 +168,11 @@ fn list_files(repo: &Path) -> AppResult<Vec<String>> {
             "--others",
             "--exclude-standard",
         ])
-        .output()
+        .output();
+    let mut files = Vec::new();
+    if let Ok(output) = &git
         && output.status.success()
     {
-        let mut files = Vec::new();
         for part in output
             .stdout
             .split(|byte| *byte == 0)
@@ -186,18 +180,32 @@ fn list_files(repo: &Path) -> AppResult<Vec<String>> {
         {
             let path = std::str::from_utf8(part)
                 .map_err(|_| io_error("git ls-files returned a non-UTF-8 path"))?;
-            files.push(path.to_owned());
+            if path.starts_with(".meros/") {
+                continue;
+            }
+            // --cached can still name deleted files or directories replaced
+            // by files. Do not turn an unrelated I/O error into a deletion.
+            match fs::metadata(repo.join(path)) {
+                Ok(meta) if meta.is_file() => files.push(path.to_owned()),
+                Ok(_) => {}
+                Err(e) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => {}
+                Err(e) => return Err(io_error(format!("cannot inspect '{path}': {e}"))),
+            }
         }
-        files.sort();
-        files.dedup();
-        files.retain(|file| !file.starts_with(".meros/"));
-        return Ok(files);
+    } else if repo.join(".git").try_exists()? {
+        // A broken Git index must not silently change the file selection
+        // policy to include ignored files from a recursive walk.
+        let output = git.map_err(|e| io_error(format!("failed to spawn git ls-files: {e}")))?;
+        return Err(io_error(format!(
+            "git ls-files failed ({}): {}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr).trim()
+        )));
+    } else {
+        walk_files(repo, repo, &mut files)?;
     }
-    let mut files = Vec::new();
-    walk_files(repo, repo, &mut files)?;
     files.sort();
     files.dedup();
-    files.retain(|file| !file.starts_with(".meros/"));
     Ok(files)
 }
 
@@ -252,53 +260,49 @@ fn references_spec(content: &str, spec_name: &str) -> bool {
     contains_bounded(content, &format!("specs/{spec_name}")) || contains_bounded(content, spec_name)
 }
 
-fn parse_command_targets(
-    command: &[String],
-) -> (BTreeSet<String>, BTreeSet<String>, bool, Option<String>) {
-    let mut tests = BTreeSet::new();
-    let mut examples = BTreeSet::new();
-    let mut lib = false;
-    let mut package = None;
-    let mut index = 0;
-    while index < command.len() {
-        let arg = command[index].as_str();
-        match arg {
-            "--test" => {
-                if let Some(value) = command.get(index + 1) {
-                    tests.insert(value.clone());
-                    index += 1;
-                }
+#[derive(Default)]
+struct Selection<'a> {
+    packages: BTreeSet<&'a str>,
+    tests: BTreeSet<&'a str>,
+    examples: BTreeSet<&'a str>,
+    lib: bool,
+}
+
+impl<'a> Selection<'a> {
+    fn parse(command: &[&'a str]) -> Self {
+        let mut selected = Self::default();
+        let mut args = command.iter().copied().take_while(|&arg| arg != "--");
+        while let Some(arg) = args.next() {
+            if arg == "--lib" {
+                selected.lib = true;
+                continue;
             }
-            "--example" => {
-                if let Some(value) = command.get(index + 1) {
-                    examples.insert(value.clone());
-                    index += 1;
-                }
-            }
-            "--lib" => lib = true,
-            "-p" | "--package" => {
-                if let Some(value) = command.get(index + 1) {
-                    package = Some(value.clone());
-                    index += 1;
-                }
-            }
-            _ => {
-                if let Some(value) = arg.strip_prefix("--test=") {
-                    tests.insert(value.to_owned());
-                } else if let Some(value) = arg.strip_prefix("--example=") {
-                    examples.insert(value.to_owned());
-                } else if let Some(value) = arg.strip_prefix("--package=") {
-                    package = Some(value.to_owned());
-                } else if let Some(value) = arg.strip_prefix("-p")
-                    && !value.is_empty()
-                {
-                    package = Some(value.to_owned());
-                }
+            let (option, value) = match arg.split_once('=') {
+                Some((option, value)) => (option, Some(value)),
+                None if arg.starts_with("-p") && arg.len() > 2 => ("-p", Some(&arg[2..])),
+                None => (arg, None),
+            };
+            let names = match option {
+                "--test" => &mut selected.tests,
+                "--example" => &mut selected.examples,
+                "-p" | "--package" => &mut selected.packages,
+                _ => continue,
+            };
+            if let Some(name) = value.or_else(|| args.next()) {
+                names.insert(name);
             }
         }
-        index += 1;
+        selected
     }
-    (tests, examples, lib, package)
+
+    fn includes(&self, target: &RawTarget) -> bool {
+        match target.kind.as_str() {
+            "target.lib" => self.lib,
+            "target.example" => self.examples.contains(target.name.as_str()),
+            "target.test" => self.tests.contains(target.name.as_str()),
+            _ => false,
+        }
+    }
 }
 
 pub fn scan_repo(repo: &Path) -> AppResult<Expected> {
@@ -309,13 +313,14 @@ pub fn scan_repo(repo: &Path) -> AppResult<Expected> {
         )));
     }
     let repo = repo.canonicalize()?;
+    if !repo.join("Cargo.toml").is_file() {
+        return Err(io_error("repository root has no Cargo.toml"));
+    }
     let packages = load_metadata(&repo)?;
     let files = list_files(&repo)?;
     let mut expected = Expected::default();
-    let workspace_names: BTreeSet<String> = packages.iter().map(|pkg| pkg.name.clone()).collect();
 
     let mut package_keys: BTreeMap<String, EntityKey> = BTreeMap::new();
-    let mut target_index = TargetIndex::default();
     let mut test_sources: Vec<(EntityKey, String)> = Vec::new();
     for package in &packages {
         let pkg_key = expected.add_entity("package", &package.name, &package.manifest_path)?;
@@ -328,25 +333,8 @@ pub fn scan_repo(repo: &Path) -> AppResult<Expected> {
         for target in &package.targets {
             let target_key = expected.add_entity(&target.kind, &target.name, &target.path)?;
             expected.add_relation(CONTAINS, &pkg_key, &target_key, Provenance::Observed)?;
-            match target.kind.as_str() {
-                "target.test" => {
-                    target_index
-                        .tests
-                        .insert(target.name.clone(), target_key.clone());
-                    test_sources.push((target_key, target.path.clone()));
-                }
-                "target.example" => {
-                    target_index
-                        .examples
-                        .insert(target.name.clone(), target_key.clone());
-                }
-                "target.lib" => {
-                    target_index
-                        .libs_by_package
-                        .insert(package.name.clone(), target_key.clone());
-                    target_index.all_libs.push(target_key);
-                }
-                _ => {}
+            if target.kind == "target.test" {
+                test_sources.push((target_key, target.path.clone()));
             }
         }
     }
@@ -356,7 +344,7 @@ pub fn scan_repo(repo: &Path) -> AppResult<Expected> {
             continue;
         };
         for dependency in &package.dependencies {
-            if dependency == &package.name || !workspace_names.contains(dependency) {
+            if dependency == &package.name {
                 continue;
             }
             let Some(dependency_key) = package_keys.get(dependency) else {
@@ -459,39 +447,23 @@ pub fn scan_repo(repo: &Path) -> AppResult<Expected> {
             let arg = item.as_str().ok_or_else(|| {
                 io_error(format!("check '{name}' argv contains a non-string item"))
             })?;
-            command.push(arg.to_owned());
+            command.push(arg);
+        }
+        if command
+            .first()
+            .is_none_or(|program| program.trim().is_empty())
+        {
+            return Err(io_error(format!("check '{name}' argv has no program")));
         }
         let check_key = expected.add_entity("check", name, registry_rel)?;
-        let (tests, examples, lib, package) = parse_command_targets(&command);
-        for target_name in tests {
-            if let Some(target_key) = target_index.tests.get(&target_name) {
-                expected.add_relation(CHECKED_BY, &check_key, target_key, Provenance::Observed)?;
+        let selected = Selection::parse(&command);
+        for package in &packages {
+            if !selected.packages.is_empty() && !selected.packages.contains(package.name.as_str()) {
+                continue;
             }
-        }
-        for target_name in examples {
-            if let Some(target_key) = target_index.examples.get(&target_name) {
-                expected.add_relation(CHECKED_BY, &check_key, target_key, Provenance::Observed)?;
-            }
-        }
-        if lib {
-            if let Some(package_name) = package {
-                if let Some(target_key) = target_index.libs_by_package.get(&package_name) {
-                    expected.add_relation(
-                        CHECKED_BY,
-                        &check_key,
-                        target_key,
-                        Provenance::Observed,
-                    )?;
-                }
-            } else {
-                for target_key in &target_index.all_libs {
-                    expected.add_relation(
-                        CHECKED_BY,
-                        &check_key,
-                        target_key,
-                        Provenance::Observed,
-                    )?;
-                }
+            for target in package.targets.iter().filter(|t| selected.includes(t)) {
+                let target_key = (target.kind.clone(), target.name.clone());
+                expected.add_relation(CHECKED_BY, &check_key, &target_key, Provenance::Observed)?;
             }
         }
     }

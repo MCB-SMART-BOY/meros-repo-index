@@ -149,7 +149,7 @@ pub fn index_edges(store: &Store, links: Links<'_>) -> AppResult<Vec<Edge>> {
 }
 
 // Extra schemas remain queryable. A writer cannot safely reconcile them.
-pub fn require_index_schema(store: &Store) -> AppResult<()> {
+fn require_index_schema(store: &Store) -> AppResult<()> {
     let actual: BTreeSet<_> = store.schemas().collect();
     let expected = BTreeSet::from(relation_schemas());
     if actual != expected {
@@ -174,26 +174,74 @@ pub fn load_state(path: &Path) -> AppResult<BoundStore> {
     Ok(index_model().recover(&bytes, &store_id()?)?)
 }
 
-pub fn write_atomic(path: &Path, bytes: &[u8]) -> AppResult<()> {
+enum Publish {
+    Replace,
+    Create,
+}
+
+// Only unlink a staging file we created. Neither a stale sibling nor a failed
+// write must affect an existing index. Merge must never replace its destination.
+fn publish(path: &Path, bytes: &[u8], mode: Publish) -> AppResult<()> {
+    let mut name = path
+        .file_name()
+        .ok_or_else(|| io_error(format!("invalid output path '{}'", path.display())))?
+        .to_os_string();
+    let pid = std::process::id();
+    name.push(match mode {
+        Publish::Replace => format!(".tmp.{pid}"),
+        Publish::Create => format!(".merge.{pid}.tmp"),
+    });
+    let temp = path.with_file_name(name);
+    let mut file = fs::File::create_new(&temp)?;
+    let written = file.write_all(bytes).and_then(|()| file.sync_all());
+    drop(file);
+    let result = written.and_then(|()| match mode {
+        Publish::Replace => fs::rename(&temp, path),
+        Publish::Create => fs::hard_link(&temp, path),
+    });
+    if result.is_err() || matches!(mode, Publish::Create) {
+        let _ = fs::remove_file(&temp);
+    }
+    result.map_err(|error| io_error(format!("cannot publish '{}': {error}", path.display())))
+}
+
+// A path like missing/../state.csr may only resolve after mkdir. Never
+// mistake a dangling symlink or an inaccessible file for a new destination.
+pub fn prepare_output(path: &Path) -> io::Result<bool> {
     if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
         fs::create_dir_all(parent)?;
     }
-    let name = path
-        .file_name()
-        .and_then(|name| name.to_str())
-        .ok_or_else(|| io_error(format!("invalid output path '{}'", path.display())))?;
-    let temp = path.with_file_name(format!("{name}.tmp.{}", std::process::id()));
-    fs::write(&temp, bytes)?;
-    if let Err(error) = fs::rename(&temp, path) {
-        let _ = fs::remove_file(&temp);
-        return Err(Box::new(error));
+    match fs::symlink_metadata(path) {
+        Ok(_) => Ok(true),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error),
     }
-    Ok(())
+}
+
+fn same_file(state: &Path, out: &Path) -> io::Result<bool> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let a = fs::metadata(state)?;
+        let b = fs::metadata(out)?;
+        Ok((a.dev(), a.ino()) == (b.dev(), b.ino()))
+    }
+    #[cfg(not(unix))]
+    {
+        Ok(state.canonicalize()? == out.canonicalize()?)
+    }
+}
+
+pub fn write_json(state: &Path, out: &Path, bytes: &[u8]) -> AppResult<()> {
+    if prepare_output(out)? && same_file(state, out)? {
+        return Err(io_error("JSON output must differ from the input state"));
+    }
+    publish(out, bytes, Publish::Replace)
 }
 
 pub fn save_state(path: &Path, store: &BoundStore) -> AppResult<()> {
     let bytes = index_model().export(store)?;
-    write_atomic(path, &bytes)
+    publish(path, &bytes, Publish::Replace)
 }
 
 // -- expected state and relation keys ---------------------------------------
@@ -317,45 +365,40 @@ impl Expected {
 // Combine observations of the same workspace. Resolve IDs in each source
 // independently, including when the two files share the same v1 StoreId.
 fn include_observations(expected: &mut Expected, store: &Store) -> AppResult<()> {
-    require_index_schema(store)?;
-    if store.object_ids().into_iter().any(|id| store.is_scope(id)) {
-        return Err(io_error(
-            "cannot merge a repository index containing scopes",
-        ));
-    }
-    // Duplicates inside a single source are ambiguous. Fix them with update
-    // on that source before combining snapshots.
-    let entities = ENTITY.index_by(store, IndexEntity::key)?;
-    FACT.index_by(store, IndexFact::key)?;
-    for row in ENTITY.iter(store) {
-        let (id, entity) = row?;
-        if store.provenance_of(id) != Some(Provenance::Observed) {
-            return Err(io_error("cannot merge an unobserved entity"));
-        }
+    let existing = collect_existing(store)?;
+    // Within one source an ambiguous key cannot be resolved by union. Update
+    // can repair it against the original checkout, preserving the first ID.
+    let unique = |ids: Vec<ObjectId>| match ids.as_slice() {
+        [id] => Ok(*id),
+        _ => Err(io_error(format!("objects {ids:?} share a business key"))),
+    };
+    for ids in existing.entities.into_values() {
+        let entity = store.get::<IndexEntity>(unique(ids)?)?;
         expected.add_entity(&entity.kind, &entity.name, &entity.path)?;
     }
-    for row in FACT.iter(store) {
-        let (id, fact) = row?;
-        if store.provenance_of(id) != Some(Provenance::Observed) {
-            return Err(io_error("cannot merge an unobserved fact"));
-        }
+    for ids in existing.facts.into_values() {
+        let fact = store.get::<IndexFact>(unique(ids)?)?;
         expected.add_fact(&fact.subject, &fact.kind, &fact.value)?;
     }
-    let key = |id| entities.key(id).ok_or(MerosError::NotFound(id));
-    for links in RELATIONS {
-        for edge in index_edges(store, links)? {
-            let id = edge.relation;
-            let provenance = store.provenance_of(id).ok_or(MerosError::NotFound(id))?;
-            if provenance == Provenance::Derived {
-                if links.schema() != DEPENDS_ON.schema() || store.lineage_of(id).is_none() {
-                    return Err(io_error("invalid derived dependency in source"));
-                }
-                // The union may have additional paths or direct evidence.
-                continue;
-            }
-            // This index merges a set of observations. Repeated identical
-            // direct rows agree, differing provenance is a conflict.
-            expected.add_relation(links, key(edge.source)?, key(edge.target)?, provenance)?;
+    for (key, records) in existing.direct {
+        let links = RELATIONS
+            .into_iter()
+            .find(|links| links.schema() == key.schema)
+            .expect("collected relation has an index declaration");
+        let (source, target) = key.endpoints(links);
+        for record in records {
+            expected.add_relation(links, source, target, record.provenance)?;
+        }
+    }
+    // Historical lineage may refer to removed inputs. Only direct evidence
+    // contributes to a union, whose transitive closure is always recomputed.
+    for (key, records) in existing.derived {
+        if key.schema != DEPENDS_ON.schema()
+            || records
+                .iter()
+                .any(|record| store.lineage_of(record.edge.relation).is_none())
+        {
+            return Err(io_error("invalid derived dependency in source"));
         }
     }
     Ok(())
@@ -371,20 +414,7 @@ pub fn merge_states(left: &Path, right: &Path, out: &Path) -> AppResult<()> {
     let mut merged = new_state()?;
     apply_expected(&mut merged, &expected)?;
     let bytes = index_model().export(&merged)?;
-    // Publish a complete sibling without ever replacing an input, even if
-    // another process claims the output name while we write.
-    let name = out
-        .file_name()
-        .ok_or_else(|| io_error("invalid merge output path"))?;
-    let mut temp_name = name.to_os_string();
-    temp_name.push(format!(".merge.{}.tmp", std::process::id()));
-    let temp = out.with_file_name(temp_name);
-    let mut file = fs::File::create_new(&temp)?;
-    let written = file.write_all(&bytes).and_then(|()| file.sync_all());
-    drop(file);
-    let published = written.and_then(|()| fs::hard_link(&temp, out));
-    let _ = fs::remove_file(&temp);
-    published.map_err(|e| io_error(format!("cannot create '{}': {e}", out.display())))
+    publish(out, &bytes, Publish::Create)
 }
 
 pub fn transitive_rule() -> AlgebraicAnnotation {
@@ -437,6 +467,15 @@ pub struct ExistingRelation {
 }
 
 impl ExistingRelation {
+    pub fn has_live_lineage(&self, store: &Store) -> bool {
+        store.lineage_of(self.edge.relation).is_some_and(|lineage| {
+            lineage.rule() == &transitive_rule()
+                && lineage.inputs().len() == 2
+                && lineage.inputs().iter().all(|&id| store.exists(id))
+                && lineage.produced_at().as_u64() <= store.revision().as_u64()
+        })
+    }
+
     fn binds_any(&self, removed: &BTreeSet<ObjectId>) -> bool {
         removed.contains(&self.edge.source) || removed.contains(&self.edge.target)
     }
@@ -451,13 +490,29 @@ pub struct ExistingState {
 }
 
 pub fn collect_existing(store: &Store) -> AppResult<ExistingState> {
+    require_index_schema(store)?;
+    if store.object_ids().into_iter().any(|id| store.is_scope(id)) {
+        return Err(io_error("unsupported repository index containing scopes"));
+    }
     let mut state = ExistingState::default();
     for row in ENTITY.iter(store) {
         let (id, entity) = row?;
+        if store.provenance_of(id) != Some(Provenance::Observed) {
+            return Err(io_error(format!(
+                "unobserved entity {}:{}",
+                entity.kind, entity.name
+            )));
+        }
         state.entities.entry(entity.key()).or_default().push(id);
     }
     for row in FACT.iter(store) {
         let (id, fact) = row?;
+        if store.provenance_of(id) != Some(Provenance::Observed) {
+            return Err(io_error(format!(
+                "unobserved fact {}:{}",
+                fact.subject, fact.kind
+            )));
+        }
         let key = fact.key();
         state.facts.entry(key).or_default().push(id);
     }
@@ -560,7 +615,9 @@ pub fn apply_expected(store: &mut BoundStore, expected: &Expected) -> AppResult<
         let derived_matches = existing.derived.len() == expected_derived.len()
             && expected_derived.iter().all(|key| {
                 existing.derived.get(key).is_some_and(|records| {
-                    records.len() == 1 && !records[0].binds_any(&removed_entity_ids)
+                    records.len() == 1
+                        && !records[0].binds_any(&removed_entity_ids)
+                        && records[0].has_live_lineage(txn)
                 })
             });
         let rebuild_derived = removed_dependency || added_dependency || !derived_matches;

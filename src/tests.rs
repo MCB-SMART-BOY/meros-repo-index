@@ -524,6 +524,10 @@ fn incompatible_role_names_in_recovered_links_are_errors() {
     assert!(index_model().export(&store).is_err());
     let registry = index_model().registry();
     let bytes = store.export(registry).unwrap();
+    let path = dir.path.join("wrong-role.csr");
+    fs::write(&path, &bytes).unwrap();
+    assert!(crate::update_index(&dir.path, &path).is_err());
+    assert_eq!(fs::read(&path).unwrap(), bytes);
     let mut recovered = BoundStore::recover(&bytes, &store_id().unwrap(), registry).unwrap();
     let error = query_relations(&recovered, VALIDATES).unwrap_err();
     assert!(
@@ -1010,4 +1014,158 @@ fn merge_prefers_a_direct_dependency_over_a_previous_derivation() {
         .unwrap();
     assert_eq!(derived_count(&merged).unwrap(), 0);
     assert!(check_drift(&merged, &expected).unwrap().is_empty());
+}
+
+#[test]
+fn task_selections_use_every_package_and_stop_at_the_argument_separator() {
+    let dir = make_fixture("selections");
+    write_file(
+        &dir.path.join("xtask/tasks.toml"),
+        "[tasks.libs]\nargv=['cargo','test','--lib','-pa','--package=c','-p','a']\n\
+         [tasks.other]\nargv=['cargo','test','--package','b','--test=spec_a','--example=ex_a']\n\
+         [tasks.args]\nargv=['cargo','test','--','--lib','--test','spec_a']\n",
+    );
+    let (store, _) = fresh_store_with_state(&dir.path);
+    assert_eq!(
+        query_checks(&store).unwrap(),
+        "checks with targets:\n  libs -> target.lib:a, target.lib:c_lib\nchecks without targets:\n  args\n  other\n"
+    );
+}
+
+#[test]
+fn stale_lineage_is_rebuilt_even_when_dependency_keys_are_unchanged() {
+    let dir = make_fixture("stale-lineage");
+    let (mut store, expected) = fresh_store_with_state(&dir.path);
+    let links = crate::model::DEPENDS_ON;
+    let direct = links
+        .strict_edges(&store)
+        .unwrap()
+        .into_iter()
+        .find(|edge| store.provenance_of(edge.relation) == Some(Provenance::Observed))
+        .unwrap();
+    store.remove(direct.relation).unwrap();
+    links
+        .insert(
+            &mut store,
+            direct.source,
+            direct.target,
+            Provenance::Observed,
+        )
+        .unwrap();
+
+    // Meros permits historical inputs in CSR. A current index needs live references.
+    let path = dir.path.join("historical.csr");
+    save_state(&path, &store).unwrap();
+    let mut recovered = load_state(&path).unwrap();
+    assert!(
+        check_drift(&recovered, &expected)
+            .unwrap()
+            .iter()
+            .any(|line| line.contains("lineage"))
+    );
+    let stats = apply_expected(&mut recovered, &expected).unwrap();
+    assert_eq!((stats.removed_relations, stats.derived_relations), (1, 1));
+    assert!(check_drift(&recovered, &expected).unwrap().is_empty());
+    assert!(!apply_expected(&mut recovered, &expected).unwrap().changed());
+}
+
+#[test]
+fn snapshot_staging_never_clobbers_an_existing_file() {
+    let dir = temp_dir("staging");
+    let path = dir.path.join("state.csr");
+    let temp = dir
+        .path
+        .join(format!("state.csr.tmp.{}", std::process::id()));
+    fs::write(&path, "previous").unwrap();
+    fs::write(&temp, "occupied").unwrap();
+    assert!(save_state(&path, &new_state().unwrap()).is_err());
+    assert_eq!(fs::read(path).unwrap(), b"previous");
+    assert_eq!(fs::read(temp).unwrap(), b"occupied");
+}
+
+#[test]
+fn unsupported_observations_remain_queryable_and_untouched() {
+    let dir = make_fixture("unsupported");
+    let (store, expected) = fresh_store_with_state(&dir.path);
+    let original = dir.path.join("original.csr");
+    let path = dir.path.join("other.csr");
+    let out = dir.path.join("merged.csr");
+    save_state(&original, &store).unwrap();
+
+    for case in ["unobserved entity", "unobserved fact", "containing scopes"] {
+        let mut other = load_state(&original).unwrap();
+        match case {
+            "unobserved entity" => {
+                let alpha = &expected.entities[&key("spec", "alpha")];
+                let id = id_of(&other, ENTITY, alpha);
+                other
+                    .update_payload(id, alpha.clone(), Provenance::Declared)
+                    .unwrap();
+            }
+            "unobserved fact" => {
+                let title = &expected.facts[&key("spec:alpha", "title")];
+                let id = id_of(&other, FACT, title);
+                other
+                    .update_payload(id, title.clone(), Provenance::Declared)
+                    .unwrap();
+            }
+            _ => {
+                other.create_scope([], Provenance::Declared).unwrap();
+            }
+        }
+        save_state(&path, &other).unwrap();
+        let bytes = fs::read(&path).unwrap();
+        let loaded = load_state(&path).unwrap();
+        assert_eq!(
+            query_coverage(&loaded).unwrap(),
+            query_coverage(&store).unwrap()
+        );
+        assert!(
+            check_drift(&loaded, &expected)
+                .unwrap_err()
+                .to_string()
+                .contains(case)
+        );
+        assert!(
+            crate::update_index(&dir.path, &path)
+                .unwrap_err()
+                .to_string()
+                .contains(case)
+        );
+        assert!(
+            merge_states(&original, &path, &out)
+                .unwrap_err()
+                .to_string()
+                .contains(case)
+        );
+        assert!(!out.exists());
+        assert_eq!(fs::read(&path).unwrap(), bytes);
+    }
+}
+
+#[test]
+fn empty_program_and_failed_publication_preserve_prior_files() {
+    let dir = make_fixture("invalid-task");
+    let state = dir.path.join("index.csr");
+    crate::update_index(&dir.path, &state).unwrap();
+    let bytes = fs::read(&state).unwrap();
+    for argv in ["[]", "['  ']", "[3]"] {
+        write_file(
+            &dir.path.join("xtask/tasks.toml"),
+            &format!("[tasks.bad]\nargv={argv}\n"),
+        );
+        assert!(crate::update_index(&dir.path, &state).is_err());
+        assert_eq!(fs::read(&state).unwrap(), bytes);
+    }
+
+    let out = dir.path.join("occupied");
+    fs::create_dir(&out).unwrap();
+    assert!(crate::model::write_json(&state, &out, b"json").is_err());
+    assert!(out.is_dir());
+    assert!(
+        !dir.path
+            .join(format!("occupied.tmp.{}", std::process::id()))
+            .exists()
+    );
+    assert_eq!(fs::read(state).unwrap(), bytes);
 }

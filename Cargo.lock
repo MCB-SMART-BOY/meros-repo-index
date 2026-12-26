@@ -60,7 +60,7 @@ checksum = "8c5964c2a3081b3db994bdcacfff4964078147fb44fa5c7e34ef919e6aabdb03"
 
 [[package]]
 name = "meros-repo-index"
-version = "0.2.3"
+version = "0.2.4"
 dependencies = [
  "meros",
  "serde_json",

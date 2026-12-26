@@ -7,11 +7,11 @@ mod query;
 mod scan;
 
 use std::env;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use crate::model::{
     AppResult, STORE_ID, apply_expected, io_error, load_state, merge_states, new_state,
-    require_index_schema, save_state, write_atomic,
+    prepare_output, save_state, write_json,
 };
 use crate::query::{
     check_drift, export_json, query_checks, query_coverage, query_entities, query_relations,
@@ -68,6 +68,42 @@ fn repo_path(flags: &Flags) -> AppResult<PathBuf> {
     }
 }
 
+fn update_index(repo: &Path, state: &Path) -> AppResult<()> {
+    let expected = scan_repo(repo)?;
+    let exists = prepare_output(state)?;
+    let mut store = if exists {
+        load_state(state)?
+    } else {
+        new_state()?
+    };
+    let stats = apply_expected(&mut store, &expected)?;
+    let counts = state_counts(&store)?;
+    if !exists || stats.changed() {
+        save_state(state, &store)?;
+    }
+    println!(
+        "updated state={} store={} revision={} changed={} entities={} facts={} relations={} \
+         [+{} ~{} -{} entities; +{} ~{} -{} facts; +{} -{} relations; derived={}]",
+        state.display(),
+        STORE_ID,
+        store.revision().as_u64(),
+        stats.changed(),
+        counts.entities,
+        counts.facts,
+        counts.relations,
+        stats.inserted_entities,
+        stats.updated_entities,
+        stats.removed_entities,
+        stats.inserted_facts,
+        stats.updated_facts,
+        stats.removed_facts,
+        stats.inserted_relations,
+        stats.removed_relations,
+        stats.derived_relations,
+    );
+    Ok(())
+}
+
 fn run() -> AppResult<()> {
     let args: Vec<String> = env::args().skip(1).collect();
     let Some(command) = args.first() else {
@@ -83,38 +119,7 @@ fn run() -> AppResult<()> {
             }
             let state = required_state(&flags)?;
             let repo = repo_path(&flags)?;
-            let mut store = if state.try_exists()? {
-                let store = load_state(state)?;
-                require_index_schema(&store)?;
-                store
-            } else {
-                new_state()?
-            };
-            let expected = scan_repo(&repo)?;
-            let stats = apply_expected(&mut store, &expected)?;
-            let counts = state_counts(&store)?;
-            save_state(state, &store)?;
-            println!(
-                "updated state={} store={} revision={} changed={} entities={} facts={} relations={} \
-                 [+{} ~{} -{} entities; +{} ~{} -{} facts; +{} -{} relations; derived={}]",
-                state.display(),
-                STORE_ID,
-                store.revision().as_u64(),
-                stats.changed(),
-                counts.entities,
-                counts.facts,
-                counts.relations,
-                stats.inserted_entities,
-                stats.updated_entities,
-                stats.removed_entities,
-                stats.inserted_facts,
-                stats.updated_facts,
-                stats.removed_facts,
-                stats.inserted_relations,
-                stats.removed_relations,
-                stats.derived_relations,
-            );
-            Ok(())
+            update_index(&repo, state)
         }
         "merge" => {
             let ([left, right], Some(out), None, None) =
@@ -195,8 +200,8 @@ fn run() -> AppResult<()> {
             let value = export_json(&store)?;
             let mut bytes = serde_json::to_string_pretty(&value)?.into_bytes();
             bytes.push(b'\n');
-            write_atomic(out, &bytes)?;
             let counts = state_counts(&store)?;
+            write_json(state, out, &bytes)?;
             println!(
                 "exported state={} out={} revision={} entities={} facts={} relations={}",
                 state.display(),

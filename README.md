@@ -6,10 +6,10 @@
 
 ## 用 Meros 仓库试一次
 
-准备稳定版 Rust、Cargo 和 Git。在一个空目录运行以下命令。示例固定 Meros 源码版本，便于复核结果。
+准备稳定版 Rust、Cargo 和 Git。在一个空目录运行以下命令。示例固定 Meros 源码版本，便于复核结果。若从本仓库源码安装，先在仓库根目录运行 `cargo install --path . --locked`，再从下面的 `git clone` 开始。
 
 ```sh
-cargo install meros-repo-index --version '=0.2.3' --locked
+cargo install meros-repo-index --version '=0.2.4' --locked
 git clone --depth 1 --branch v0.4.0 https://github.com/MCB-SMART-BOY/meros.git
 meros-repo-index update --repo meros --state index.csr
 meros-repo-index check --repo meros --state index.csr
@@ -19,7 +19,7 @@ meros-repo-index query --state index.csr coverage
 第一次建档后，`check` 输出如下。
 
 ```text
-ok store=meros-repo-index-v1 revision=8 entities=230 facts=14 relations=105
+ok store=meros-repo-index-v1 revision=8 entities=230 facts=14 relations=109
 ```
 
 在 `coverage` 输出中，`spec object-model` 下的 `test release_metadata` 可以追到 `checks: release-metadata`。这里只能看到源码引用和检查命令的对应关系。测试是否执行、是否通过，需要另外查看运行记录。
@@ -34,9 +34,9 @@ ok store=meros-repo-index-v1 revision=8 entities=230 facts=14 relations=105
 | 区分直接依赖和推导出的间接依赖 | `meros-repo-index query --state index.csr relations index.depends_on` |
 | 导出带编号、角色、来源和推导依据的 JSON | `meros-repo-index export-json --state index.csr --out index.json` |
 
-切换分支或修改文件后，先运行 `check`。发现差异时，程序输出 `drift:` 行并以状态码 1 退出。确认要同步后，再运行相同的 `update`。只修改规范标题时，规范、标题和指向规范的关系都保留原编号。输入没有变化时修订号不变。读取或解析失败也会返回 1，具体原因见标准错误。
+切换分支或修改文件后，先运行 `check`。发现差异时，程序输出 `drift:` 行并以状态码 1 退出。确认要同步后，再运行相同的 `update`。只修改规范标题时，规范、标题和指向规范的关系都保留原编号。输入没有变化时，已有快照的修订号和文件都保持不变。空工作区首次运行也会生成快照。读取或解析失败也会返回 1，具体原因见标准错误。
 
-每份工作区使用单独的状态文件，同一时间只让一个进程写入。导出 JSON 时另选文件名。重要快照请另存备份，遇到截断文件时可恢复备份，或指定新文件重新建档。
+每份工作区使用单独的状态文件，同一时间只让一个进程写入。导出 JSON 时另选文件名。程序拒绝让 JSON 输出覆盖输入快照，在 Unix 上也会检查硬链接。更新和导出都先在同目录独占创建临时文件，写入并同步成功后再替换目标。重要快照请另存备份，遇到截断文件时可恢复备份，或指定新文件重新建档。
 
 ## 合并同一工作区的两份观察
 
@@ -56,36 +56,53 @@ meros-repo-index check --repo meros --state combined.csr
 | 事实 | 主体、属性 | 同键的值不同，例如包版本不同 |
 | 直接关系 | 关系名、每个具名角色绑定的实体键 | 同一关系的来源标记不同 |
 
-合并计算的是观察集合。同一份或不同输入中的平行直接关系，只要角色、端点和来源标记相同，合并后就保留一条。需要区分每次记录时，请保留原始存档并分别查询。工具在各自快照中查找实体键，再在新 Store 中重建引用并重新推导间接依赖。若一边只推导出间接依赖，另一边直接观察到同一依赖，合并后只保留直接记录。单份输入含重复实体键或事实键时，请先核对 `check` 输出，在对应的检出上对副本执行 `update` 修复。扩展关系、Scope 和来源并非 `observed` 的实体或事实超出合并范围。冲突时不会创建输出，也不会修改输入。合并先写同目录的临时文件，完成后通过硬链接创建目标文件。请使用支持硬链接的文件系统，目标名必须尚未使用。
+合并计算的是观察集合。同一份或不同输入中的平行直接关系，只要角色、端点和来源标记相同，合并后就保留一条。需要区分每次记录时，请保留原始存档并分别查询。工具在各自快照中查找实体键，再在新 Store 中重建引用并重新推导间接依赖。若一边只推导出间接依赖，另一边直接观察到同一依赖，合并后只保留直接记录。单份输入含重复实体键或事实键时，请先核对 `check` 输出，在对应的检出上对副本执行 `update` 修复。冲突时不会创建输出，也不会修改输入。合并先写同目录的临时文件，完成后通过硬链接创建目标文件。请使用支持硬链接的文件系统，目标名必须尚未使用。
 
 ## 输入范围
 
-- `update` 和 `check` 需要工作区根目录的 `Cargo.toml` 和 `xtask/tasks.toml`。省略 `--repo` 时使用当前目录。任务清单采用 [Meros 的格式](https://github.com/MCB-SMART-BOY/meros/blob/v0.4.0/xtask/tasks.toml)，每个 `[tasks.NAME]` 需提供字符串数组 `argv`。
+- `update` 和 `check` 需要工作区根目录的 `Cargo.toml` 和 `xtask/tasks.toml`。省略 `--repo` 时使用当前目录。任务清单采用 [Meros 的格式](https://github.com/MCB-SMART-BOY/meros/blob/v0.4.0/xtask/tasks.toml)，每个 `[tasks.NAME]` 需提供非空字符串数组 `argv`，第一项必须是非空白的程序名。
 - [扫描器](src/scan.rs) 调用 `cargo metadata --no-deps`，只连接工作区成员之间的依赖，包含开发依赖。按工作区中的包名和目标类型、名称匹配。相同类型和名称的目标指向不同路径时会报告冲突。
-- 规范来自 `specs/` 直属的 Markdown 文件。按 Cargo 测试目标入口源码中的规范文件名或名称查找引用，注释也可能命中。检查命令识别显式的 `--test`、`--example` 和 `--lib` 等选项，不会执行这些命令。
+- Git 工作树取已跟踪文件和未被忽略的新文件，排除已删除或变为目录的旧文件，即使这些变化尚未暂存。带 `.git` 的仓库在 `git ls-files` 出错时停止，避免把忽略文件写入索引。独立源码归档通过目录遍历扫描。
+- 规范来自 `specs/` 直属的 Markdown 文件。按 Cargo 测试目标入口源码中的规范文件名或名称查找引用，注释也可能命中。检查命令识别显式的 `--test`、`--example` 和 `--lib`，不会执行这些命令。可重复使用 `-p` 或 `--package` 指定多个包。只匹配这些包的目标，并在 `--` 处停止解析。工具按名称匹配，不会展开 Cargo 包选择通配符。
 
 ## 升级已有索引
 
-当前源码使用 crates.io 的 `meros 0.4.5`。已发布的 0.2.3 使用 `meros 0.4.4`。两者都可以直接读取 0.1.0 到 0.2.2 的 CSR v1 存档。Store 身份仍为 `meros-repo-index-v1`，JSON 格式仍为 `meros-repo-index-export-v1`。升级时先复制原存档，对副本运行 `query` 和 `check`。
+0.2.4 可以直接读取 0.1.0 到 0.2.3 的 CSR v1 存档。Store 身份仍为 `meros-repo-index-v1`，JSON 格式仍为 `meros-repo-index-export-v1`。构建使用 crates.io 依赖，具体版本见 [Cargo.lock](Cargo.lock)。
 
+**先保留原档，再用副本核对差异。** 下面以同一份 Meros 检出为例。先查看 `check` 输出，确认差异符合预期后再执行更新和复查。
+
+```sh
+cp index.csr upgrade.csr
+meros-repo-index query --state upgrade.csr summary
+meros-repo-index check --repo meros --state upgrade.csr
+```
+
+```sh
+meros-repo-index update --repo meros --state upgrade.csr
+meros-repo-index check --repo meros --state upgrade.csr
+meros-repo-index query --state upgrade.csr checks
+```
+
+- 多包检查可能产生新的 `index.checked_by` 关系。以 Meros `v0.4.0` 为例，`build-no-std` 和 `lint-no-std` 各补上 `meros_core`、`meros_dag` 两个库，关系数从 105 增至 109。旧程序仍能读取新版快照，按旧规则运行 `check` 时会报告这四条额外关系。
+- 若间接依赖的推导依据引用了已删除的关系编号，`check` 会报告异常，`update` 会从当前直接关系重新推导。含扩展关系、Scope 或来源并非 `observed` 的实体、事实的快照仍可查询。`check` 会报告不兼容，`update` 和 `merge` 会拒绝写入。
 - 遇到重复的实体或事实，`check` 报告重复次数。`update` 保留该键最早的编号，修复指向重复实体的关系。导出时能看到同一对端点上的每条关系，绑定顺序与存档一致。
 - 恢复存档时先检查四种关系的声明，即使没有记录也会检查。每种关系有两个指定角色，各自必须绑定一个实体。例如 `index.validates` 需要 `test` 和 `spec`。只有 `index.depends_on` 声明从 `dependent` 到 `dependency` 的传递规则，缺少或颠倒该规则会导致拒绝读取。`update` 遇到这类错误时保留原文件，可从备份恢复，或另选文件名重建。
 
 ### 如何核对增量更新
 
-[索引模型](src/model.rs) 通过一个 `Model<BoundStore>` 声明两种载荷、快照编解码器、四种关系和依赖传递规则。新建用 `bound`，保存用 `export`，恢复用 `recover`。合并时对每份快照调用 `Objects::index_by` 重建双向目录。更新时允许修复旧存档的重复键，选定保留的编号后再写入关系，同一事务跳过未变化的实体和事实。
+[索引模型](src/model.rs) 通过一个 `Model<BoundStore>` 声明两种载荷、快照编解码器、四种关系和依赖传递规则。新建用 `bound`，保存用 `export`，恢复用 `recover`。检查、更新和合并都通过 `collect_existing` 按每份快照自己的编号解析实体键和具名角色。更新时允许修复旧存档的重复键，选定保留的编号后再写入关系，同一事务跳过未变化的实体和事实。
 
 **原样恢复保留局部编号，重建和合并后应按业务键查找。** [重建测试](src/tests.rs) 将事实先于实体写入新 Store，原先指向实体的编号现在指向事实。重建目录后，按业务键解析的载荷、规范覆盖和工程检查查询仍然一致。
 
-对照 0.2.0 和 0.2.1 时，将输入从 Meros [1de90a6](https://github.com/MCB-SMART-BOY/meros/commit/1de90a6) 切换到 [v0.4.0](https://github.com/MCB-SMART-BOY/meros/tree/v0.4.0)，两版都报告 275 行差异。更新后实体从 292 个变为 230 个，关系从 287 条变为 105 条。再增加一份规范和一个检查，给测试入口添加规范引用，实体和关系分别增至 232 个和 107 条。撤回这些改动后，两项计数恢复。各阶段的 CSR、JSON 和查询结果在两版间逐字节一致，旧程序也能读回新版结果。无效任务清单、截断快照和角色名称错误的关系都会让新版停止更新，原文件保持不变。
+用 0.1.0、0.2.0、0.2.1、0.2.2 和 0.2.3 分别为 Meros [v0.4.2](https://github.com/MCB-SMART-BOY/meros/tree/v0.4.2) 建档。用 0.2.4 将每份副本更新到 [v0.4.3](https://github.com/MCB-SMART-BOY/meros/tree/v0.4.3)，与全新索引按业务键核对实体、事实、角色、来源、路径和查询，结果一致。五个旧程序都能读回更新后的 CSR 并导出相同的 JSON。双向 `check` 的四条差异均来自多包检查。
 
 ### 合并与完整扫描的实测
 
-为模拟局部观察，从 Meros [v0.4.2](https://github.com/MCB-SMART-BOY/meros/tree/v0.4.2) 的两份源码副本中分别移除 `specs/object-model.md` 和 `specs/relation-semantics.md`，独立建档。两份索引共享 232 个实体键，其中 2 个在两边编号不同。合并后有 234 个实体、14 条事实和 110 条关系。
+为模拟局部观察，从 Meros [v0.4.2](https://github.com/MCB-SMART-BOY/meros/tree/v0.4.2) 的两份源码副本中分别移除 `specs/object-model.md` 和 `specs/relation-semantics.md`，独立建档。两份索引各有 233 个实体和 13 条事实。合并后有 234 个实体、14 条事实和 114 条关系。
 
-在 [1de90a6](https://github.com/MCB-SMART-BOY/meros/commit/1de90a6) 重复这个实验，另外从左侧副本的 `crates/meros-core/Cargo.toml` 和右侧副本的 `crates/meros/Cargo.toml` 中分别删去工作区内的包依赖声明。两边各自推导出 21 和 12 条间接依赖。合并后得到 27 条，其中 3 条只在合并后出现。
+在 [1de90a6](https://github.com/MCB-SMART-BOY/meros/commit/1de90a6) 重复这个实验，另外从左侧副本的 `crates/meros-core/Cargo.toml` 和右侧副本的 `crates/meros/Cargo.toml` 中分别删去工作区内的包依赖声明。两边各自推导出 21 和 12 条间接依赖。合并后得到 27 条，其中 3 条只在合并后出现，分别从 `meros` 指向 `meros-codec-csr`、`meros-derivation-transitive` 和 `meros-query-indexed`。
 
-两轮实验中，交换输入顺序、再次合入左侧快照得到的 CSR 均与原始完整源码的全新索引逐字节相同。合并结果导出的 JSON 也与完整扫描一致。将左侧输入改由 0.2.1 生成，两轮都得到相同的 CSR，0.2.1 也能读回并通过 `check`。将两个源码版本的完整索引合并时，`package:meros:version` 值冲突，输出未创建。
+两轮实验中，交换输入顺序、再次合入左侧快照得到的 CSR 均与原始完整源码的全新索引逐字节相同。合并结果导出的 JSON 也与完整扫描一致。若直接合并 Meros `v0.4.2` 和 `v0.4.3` 的完整索引，`package:meros:version` 的值冲突，程序会保留输入且不创建输出。
 
 ## 本地开发与复验
 
@@ -104,7 +121,9 @@ meros-repo-index check --repo meros --state combined.csr
 cargo xtask replay --repo ../meros --before v0.4.2 --after v0.4.3
 ```
 
-`replay` 用 `git archive` 将两个提交解到临时目录，各自建档并运行 `check`。它要求直接合并时出现同键事实值冲突（这两个版本的冲突项是 `package:meros:version`），同时验证两个输入不变且没有产生输出。随后把旧索引的副本更新到新版本，与独立重建的新索引合并，核对合并结果的 CSR 和 JSON 与全新建档逐字节一致。换用没有事实冲突的两个提交时，复验会失败。
+`replay` 用 `git archive` 将两个提交解到临时目录，各自建档并运行 `check`。它要求直接合并时出现同键事实值冲突（这两个版本的冲突项是 `package:meros:version`），同时验证两个输入不变且没有产生输出。换用没有事实冲突的两个提交时，复验会失败。
+
+随后将旧索引副本更新到新版本，并重复更新一次确认 CSR 内容没有变化。程序先将增量索引和它自身合并，再与全新索引按两个顺序合并。三次产生的 CSR 和 JSON 都应与全新建档逐字节相同。单独合并增量索引可以发现仅靠另一份输入补齐的遗漏。复验还会核对 `coverage`、`checks` 及实体的类型、名称和路径。
 
 该命令不切换分支，不读写已有的 `.meros`，也不会自动在 CI 中访问其他仓库。
 
@@ -118,9 +137,7 @@ cargo xtask replay --repo ../meros --before v0.4.2 --after v0.4.3 \
 
 指定程序找不到或执行失败时，命令返回错误。省略 `--bin` 时仍由 `cargo run --locked` 运行当前项目。复验通过后，`--out` 在已有的父目录下新建结果目录，拒绝覆盖原目录。目录中包含两次独立建档的 `before.csr` 和 `after.csr`、增量更新的 `updated.csr`、合并结果 `merged.csr` 和 `merged.json`。用相同的提交复验候选程序时另选输出目录，两次命令都成功后按同名文件逐字节对比。
 
-升级依赖前，[Meros 的候选版本检查](https://github.com/MCB-SMART-BOY/meros/blob/bbc271bbaad9d87133750f2835d3a5167dcec700/docs/engineering/verification.md#candidates)用同一份 `meros-repo-index 0.2.2` 源码做了两次构建。基线使用锁定的 `meros 0.4.3` 和 `libmeros 0.1.0`，候选使用本地的 `meros 0.4.4` 和 `libmeros 0.1.1`。两次构建各通过 19 项产品测试。
-
-输入从 Meros `v0.4.2` 切换到 `v0.4.3` 时，实体从 234 个增至 237 个，关系从 110 条增至 113 条，事实保持 14 条。两次构建都按预期拒绝了包版本冲突，更新和合并后，上述五个文件在两次构建间逐字节相同。
+0.2.4 的实测输入从 Meros `v0.4.2` 切换到 `v0.4.3` 时，实体从 234 个增至 237 个，关系从 114 条增至 117 条，事实保持 14 条。旧版的依赖对照结果见[版本记录](CHANGELOG.md#023)。
 
 ## 许可证
 

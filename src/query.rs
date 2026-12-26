@@ -9,7 +9,7 @@ use serde_json::{Value, json};
 use crate::model::{
     AppResult, BusinessKey, CHECKED_BY, ENTITY, Expected, FACT, IndexEntity, RELATIONS, RecordIds,
     STORE_ID, VALIDATES, collect_existing, expected_derived_keys, index_edges, io_error,
-    relation_schemas, transitive_rule,
+    relation_schemas,
 };
 
 #[derive(Default)]
@@ -412,9 +412,7 @@ pub fn check_drift(store: &BoundStore, expected: &Expected) -> AppResult<Vec<Str
         drift.push(format!(
             "schema set differs: actual={actual_schemas:?} expected={expected_schemas:?}"
         ));
-        if !expected_schemas.is_subset(&actual_schemas) {
-            return Ok(drift);
-        }
+        return Ok(drift);
     }
     let existing = collect_existing(store)?;
 
@@ -465,7 +463,6 @@ pub fn check_drift(store: &BoundStore, expected: &Expected) -> AppResult<Vec<Str
 
     let expected_derived = expected_derived_keys(expected);
     let revision = store.revision().as_u64();
-    let rule = transitive_rule();
     for key in &expected_derived {
         match existing.derived.get(key) {
             None => drift.push(format!(
@@ -482,15 +479,11 @@ pub fn check_drift(store: &BoundStore, expected: &Expected) -> AppResult<Vec<Str
                     ));
                 }
                 for record in records {
-                    match store.lineage_of(record.edge.relation) {
-                        Some(lineage)
-                            if lineage.rule() == &rule
-                                && lineage.inputs().len() == 2
-                                && lineage.produced_at().as_u64() <= revision => {}
-                        _ => drift.push(format!(
+                    if !record.has_live_lineage(store) {
+                        drift.push(format!(
                             "derived relation '{}' bindings={:?} has invalid or missing lineage",
                             key.schema, key.bindings
-                        )),
+                        ));
                     }
                 }
             }
