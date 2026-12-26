@@ -1,5 +1,9 @@
 # 版本记录
 
+## 未发布
+
+- 当前源码使用 `meros 0.4.5` 和 `libmeros 0.1.2`，继续读写 CSR v1 和 JSON v1。
+
 ## 0.2.3
 
 - 升级到 `meros 0.4.4`，锁定 `libmeros 0.1.1`，沿用 CSR v1 和 JSON v1。

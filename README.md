@@ -66,7 +66,7 @@ meros-repo-index check --repo meros --state combined.csr
 
 ## 升级已有索引
 
-0.2.3 使用 crates.io 的 `meros 0.4.4`，可以直接读取 0.1.0 到 0.2.2 的 CSR v1 存档。Store 身份仍为 `meros-repo-index-v1`，JSON 格式仍为 `meros-repo-index-export-v1`。升级时先复制原存档，对副本运行 `query` 和 `check`。
+当前源码使用 crates.io 的 `meros 0.4.5`。已发布的 0.2.3 使用 `meros 0.4.4`。两者都可以直接读取 0.1.0 到 0.2.2 的 CSR v1 存档。Store 身份仍为 `meros-repo-index-v1`，JSON 格式仍为 `meros-repo-index-export-v1`。升级时先复制原存档，对副本运行 `query` 和 `check`。
 
 - 遇到重复的实体或事实，`check` 报告重复次数。`update` 保留该键最早的编号，修复指向重复实体的关系。导出时能看到同一对端点上的每条关系，绑定顺序与存档一致。
 - 恢复存档时先检查四种关系的声明，即使没有记录也会检查。每种关系有两个指定角色，各自必须绑定一个实体。例如 `index.validates` 需要 `test` 和 `spec`。只有 `index.depends_on` 声明从 `dependent` 到 `dependency` 的传递规则，缺少或颠倒该规则会导致拒绝读取。`update` 遇到这类错误时保留原文件，可从备份恢复，或另选文件名重建。
