@@ -6,10 +6,10 @@
 
 ## 用 Meros 仓库试一次
 
-准备最新 stable 通道的 Rust、Cargo 和 Git。在一个空目录运行以下命令。示例固定 Meros 源码版本，便于复核结果。若从本仓库源码安装，先在仓库根目录运行 `cargo install --path . --locked`，再从下面的 `git clone` 开始。
+准备最新 stable 通道的 Rust、Cargo 和 Git。以下命令使用 rustup 选择稳定版，并固定 Meros 源码版本，便于复核结果。若从本仓库源码安装，先在仓库根目录运行 `cargo +stable install --path . --locked`，再从下面的 `git clone` 开始。
 
 ```sh
-cargo install meros-repo-index --version '=0.2.4' --locked
+cargo +stable install meros-repo-index --version '=0.2.4' --locked
 git clone --depth 1 --branch v0.4.0 https://github.com/MCB-SMART-BOY/meros.git
 meros-repo-index update --repo meros --state index.csr
 meros-repo-index check --repo meros --state index.csr
@@ -108,7 +108,7 @@ meros-repo-index query --state upgrade.csr checks
 
 仓库通过 [rust-toolchain.toml](rust-toolchain.toml) 选择 Rust 的 `stable` 通道，使用 rustfmt 和 Clippy。使用 rustup 时可先运行 `rustup update stable` 更新到最新稳定版。[CI](.github/workflows/ci.yml) 安装 stable 及这两个组件，执行 `cargo +stable xtask ci`。
 
-[根工作区](Cargo.toml) 包含命令行工具和只使用标准库的 [xtask](xtask/Cargo.toml)，共享 Rust 2024 edition 和根目录的 `Cargo.lock`。默认成员是 `meros-repo-index`，`cargo build --locked` 构建产品，`cargo test --workspace --locked` 测试两个成员。xtask 随源码维护，关闭独立发布。运行 `cargo xtask help` 查看工程任务。
+[根工作区](Cargo.toml) 包含命令行工具和只使用标准库的 [xtask](xtask/Cargo.toml)，共享 Rust 2024 edition 和根目录的 `Cargo.lock`。默认成员是 `meros-repo-index`，`cargo build --locked` 构建产品，`cargo test --workspace --locked` 测试两个成员。xtask 只随完整仓库源码提供，已从 crates.io 发行包中排除。在仓库根目录运行 `cargo xtask help` 查看工程任务。
 
 | 命令 | 检查内容 |
 | --- | --- |
