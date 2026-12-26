@@ -21,6 +21,6 @@ keywords = ["cargo", "dependencies", "index", "meros"]
 include = ["src/**", "tests/**", "Cargo.toml", "Cargo.lock", "README.md", "CHANGELOG.md", "LICENSE-*"]
 
 [dependencies]
-meros = "0.4.5"
+meros = "0.4.6"
 serde_json = "1"
 toml = "0.9"

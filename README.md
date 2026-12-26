@@ -6,11 +6,13 @@
 
 ## 用 Meros 仓库试一次
 
-准备最新 stable 通道的 Rust、Cargo 和 Git。以下命令使用 rustup 选择稳定版，并固定 Meros 源码版本，便于复核结果。若从本仓库源码安装，先在仓库根目录运行 `cargo +stable install --path . --locked`，再从下面的 `git clone` 开始。
+准备最新 stable 通道的 Rust、Cargo 和 Git。以下命令使用 rustup 选择稳定版，并检出 [Meros 0.4.6 的发行提交](https://github.com/MCB-SMART-BOY/meros/commit/20e9817d89e85a62a034b450446519b811e494ad)，便于复核结果。若从本仓库源码安装，先在仓库根目录运行 `cargo +stable install --path . --locked`，再从下面的 `git init` 开始。
 
 ```sh
 cargo +stable install meros-repo-index --version '=0.2.4' --locked
-git clone --depth 1 --branch v0.4.0 https://github.com/MCB-SMART-BOY/meros.git
+git init -q meros
+git -C meros fetch --depth 1 https://github.com/MCB-SMART-BOY/meros.git 20e9817d89e85a62a034b450446519b811e494ad
+git -C meros checkout --quiet --detach FETCH_HEAD
 meros-repo-index update --repo meros --state index.csr
 meros-repo-index check --repo meros --state index.csr
 meros-repo-index query --state index.csr coverage
@@ -19,7 +21,7 @@ meros-repo-index query --state index.csr coverage
 第一次建档后，`check` 输出如下。
 
 ```text
-ok store=meros-repo-index-v1 revision=8 entities=230 facts=14 relations=109
+ok store=meros-repo-index-v1 revision=8 entities=258 facts=14 relations=134
 ```
 
 在 `coverage` 输出中，`spec object-model` 下的 `test release_metadata` 可以追到 `checks: release-metadata`。这里只能看到源码引用和检查命令的对应关系。测试是否执行、是否通过，需要另外查看运行记录。
@@ -60,14 +62,14 @@ meros-repo-index check --repo meros --state combined.csr
 
 ## 输入范围
 
-- `update` 和 `check` 需要工作区根目录的 `Cargo.toml` 和 `xtask/tasks.toml`。省略 `--repo` 时使用当前目录。任务清单采用 [Meros 的格式](https://github.com/MCB-SMART-BOY/meros/blob/v0.4.0/xtask/tasks.toml)，每个 `[tasks.NAME]` 需提供非空字符串数组 `argv`，第一项必须是非空白的程序名。
+- `update` 和 `check` 需要工作区根目录的 `Cargo.toml` 和 `xtask/tasks.toml`。省略 `--repo` 时使用当前目录。任务清单采用 [Meros 的格式](https://github.com/MCB-SMART-BOY/meros/blob/20e9817d89e85a62a034b450446519b811e494ad/xtask/tasks.toml)，每个 `[tasks.NAME]` 需提供非空字符串数组 `argv`，第一项必须是非空白的程序名。
 - [扫描器](src/scan.rs) 调用 `cargo metadata --no-deps`，只连接工作区成员之间的依赖，包含开发依赖。按工作区中的包名和目标类型、名称匹配。相同类型和名称的目标指向不同路径时会报告冲突。
 - Git 工作树取已跟踪文件和未被忽略的新文件，排除已删除或变为目录的旧文件，即使这些变化尚未暂存。带 `.git` 的仓库在 `git ls-files` 出错时停止，避免把忽略文件写入索引。独立源码归档通过目录遍历扫描。
 - 规范来自 `specs/` 直属的 Markdown 文件。按 Cargo 测试目标入口源码中的规范文件名或名称查找引用，注释也可能命中。检查命令识别显式的 `--test`、`--example` 和 `--lib`，不会执行这些命令。可重复使用 `-p` 或 `--package` 指定多个包。只匹配这些包的目标，并在 `--` 处停止解析。工具按名称匹配，不会展开 Cargo 包选择通配符。
 
 ## 升级已有索引
 
-0.2.4 可以直接读取 0.1.0 到 0.2.3 的 CSR v1 存档。Store 身份仍为 `meros-repo-index-v1`，JSON 格式仍为 `meros-repo-index-export-v1`。构建使用 crates.io 依赖，具体版本见 [Cargo.lock](Cargo.lock)。
+0.2.4 可以直接读取 0.1.0 到 0.2.3 的 CSR v1 存档。Store 身份仍为 `meros-repo-index-v1`，JSON 格式仍为 `meros-repo-index-export-v1`。[Cargo.lock](Cargo.lock) 锁定 crates.io 正式包 `meros 0.4.6`、`libmeros 0.1.3` 和 `meros-dag 0.1.2`。
 
 **先保留原档，再用副本核对差异。** 下面以同一份 Meros 检出为例。先查看 `check` 输出，确认差异符合预期后再执行更新和复查。
 
@@ -83,7 +85,7 @@ meros-repo-index check --repo meros --state upgrade.csr
 meros-repo-index query --state upgrade.csr checks
 ```
 
-- 多包检查可能产生新的 `index.checked_by` 关系。以 Meros `v0.4.0` 为例，`build-no-std` 和 `lint-no-std` 各补上 `meros_core`、`meros_dag` 两个库，关系数从 105 增至 109。旧程序仍能读取新版快照，按旧规则运行 `check` 时会报告这四条额外关系。
+- 多包检查可能产生新的 `index.checked_by` 关系。以开头的 Meros 0.4.6 检出为例，从 0.2.3 升级后，`build-no-std` 和 `lint-no-std` 各补上 `meros_core`、`meros_dag` 两个库，关系数从 130 增至 134。旧程序仍能读取新版快照，按旧规则运行 `check` 时会报告这四条额外关系。
 - 若间接依赖的推导依据引用了已删除的关系编号，`check` 会报告异常，`update` 会从当前直接关系重新推导。含扩展关系、Scope 或来源并非 `observed` 的实体、事实的快照仍可查询。`check` 会报告不兼容，`update` 和 `merge` 会拒绝写入。
 - 遇到重复的实体或事实，`check` 报告重复次数。`update` 保留该键最早的编号，修复指向重复实体的关系。导出时能看到同一对端点上的每条关系，绑定顺序与存档一致。
 - 恢复存档时先检查四种关系的声明，即使没有记录也会检查。每种关系有两个指定角色，各自必须绑定一个实体。例如 `index.validates` 需要 `test` 和 `spec`。只有 `index.depends_on` 声明从 `dependent` 到 `dependency` 的传递规则，缺少或颠倒该规则会导致拒绝读取。`update` 遇到这类错误时保留原文件，可从备份恢复，或另选文件名重建。
@@ -117,10 +119,10 @@ meros-repo-index query --state upgrade.csr checks
 | `cargo xtask ci` | 在 `quick` 通过后运行 `cargo package --package meros-repo-index --locked`，与 GitHub Actions 一致 |
 | `cargo xtask release-check` | 要求 Git 工作树干净，运行 `quick`，再由 `cargo publish --package meros-repo-index --dry-run --locked` 打包并编译验证，不会上传 |
 
-要复验真实的版本升级，请准备 Git、tar 和包含这两个标签的本地 Meros 仓库，按实际位置调整 `--repo`。
+要复验真实的版本升级，请准备 Git、tar 和同时包含 `v0.4.5` 标签和 0.4.6 发行提交的本地 Meros 仓库。开头的浅检出只有一个提交，复验时请使用完整克隆并按实际位置调整 `--repo`。
 
 ```sh
-cargo xtask replay --repo ../meros --before v0.4.2 --after v0.4.3
+cargo xtask replay --repo ../meros --before v0.4.5 --after 20e9817d89e85a62a034b450446519b811e494ad
 ```
 
 `replay` 用 `git archive` 将两个提交解到临时目录，各自建档并运行 `check`。它要求直接合并时出现同键事实值冲突（这两个版本的冲突项是 `package:meros:version`），同时验证两个输入不变且没有产生输出。换用没有事实冲突的两个提交时，复验会失败。
@@ -133,13 +135,13 @@ cargo xtask replay --repo ../meros --before v0.4.2 --after v0.4.3
 
 ```sh
 cargo build --locked
-cargo xtask replay --repo ../meros --before v0.4.2 --after v0.4.3 \
+cargo xtask replay --repo ../meros --before v0.4.5 --after 20e9817d89e85a62a034b450446519b811e494ad \
   --bin target/debug/meros-repo-index --out target/replay-baseline
 ```
 
 指定程序找不到或执行失败时，命令返回错误。省略 `--bin` 时由 `cargo run --package meros-repo-index --locked` 运行产品。复验通过后，`--out` 在已有的父目录下新建结果目录，拒绝覆盖原目录。目录中包含两次独立建档的 `before.csr` 和 `after.csr`、增量更新的 `updated.csr`、合并结果 `merged.csr` 和 `merged.json`。用相同的提交复验候选程序时另选输出目录，两次命令都成功后按同名文件逐字节对比。
 
-0.2.4 的实测输入从 Meros `v0.4.2` 切换到 `v0.4.3` 时，实体从 234 个增至 237 个，关系从 114 条增至 117 条，事实保持 14 条。旧版的依赖对照结果见[版本记录](CHANGELOG.md#023)。
+0.2.4 的实测输入从 Meros 0.4.5 切换到 0.4.6 时，实体从 245 个增至 258 个，关系从 127 条增至 134 条。事实保持 14 条，其中 4 条的值发生变化。旧版的依赖对照结果见[版本记录](CHANGELOG.md#023)。
 
 ## 许可证
 
