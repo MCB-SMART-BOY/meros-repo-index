@@ -64,6 +64,8 @@ ok store=meros-repo-index-v1 revision=8 entities=258 facts=14 relations=134
 
 0.3.0 的默认文本用操作和输入位置定位错误，保留 `check` 的 `drift:` 标准输出和退出码 1。差异行只说明记录类别与变化，不打印事实值、路径和业务键。要在本机核对内容，可另行使用 `query` 或将两份索引分别导出为 JSON。
 
+查询先检查命令、参数个数与非空要求，再读取快照。未知查询或缺少参数时返回 `repo_index.usage`。带有有效参数的 `relations` 需要先读档才能确定该关系是否存在。
+
 供程序使用时，将 `--diagnostic-format=json` 放在子命令之前。成功时保留原有的标准输出格式。失败时返回 1，标准错误包含一行 JSON，参数值、文件名、载荷与原始错误链不进入诊断。成功的查询和导出仍然是本地数据，分享前应自行审阅。
 
 ```sh
@@ -83,9 +85,9 @@ meros-repo-index --diagnostic-format=json merge left.csr right.csr --out combine
 | `different` | `check` 确认有差异。JSON 模式下标准输出为空，标准错误一行 `repo_index.drift` 和差异条数 `count`，退出 1。先核对检出和快照。含扩展关系的索引仍可查询，`check` 会报告不兼容 |
 | `failed` | 根据 `code`、`stage` 和 `action` 处理。缺档为 `repo_index.state_missing`，版本或身份不符分别为 `repo_index.state_version`、`repo_index.state_identity`。截断时保留原档，恢复备份或另名重建 |
 | `unknown` | 在替换或链接目标时未能确认结果。先核对目标，避免重复写入 |
-| `saved` | 文件已保存。单独清理临时文件失败时，`repo_index.cleanup` 为告警，退出 0。若打印回执失败，`repo_index.stdout` 返回 1，仍注明已保存。主错误和清理失败并存时，`warning` 单列清理告警 |
+| `saved` | 文件已保存。单独清理临时文件失败时，`repo_index.cleanup` 为告警，退出 0。若打印回执失败，`repo_index.stdout` 返回 1，仍注明已保存。`update` 此时另给 `changed` 表示是否实际创建或替换了快照。空工作区首次建档也算创建，成功回执原有的 `changed` 统计仍只反映记录变动。主错误和清理失败并存时，`warning` 单列清理告警 |
 
-`role` 指出现问题的输入或输出位置，可取 `state`、`left`、`right`、`repo` 或 `out`。合并读到右侧才发现冲突时，两份快照都需要复核。查询仅回传已识别的 `query` 种类。关系声明的目标类型与基数错误分别为 `repo_index.schema_target` 和 `repo_index.schema_multiplicity`，`schema_role` 指模型要求的角色。
+`role` 指出现问题的输入或输出位置，可取 `state`、`left`、`right`、`repo` 或 `out`。合并读到右侧才发现冲突时，两份快照都需要复核。查询仅回传已识别的 `query` 种类。关系声明的目标类型与基数错误分别为 `repo_index.schema_target` 和 `repo_index.schema_multiplicity`，`schema_role` 指模型要求的角色。严格读取时，`repo_index.relation_scan` 表示无法开始扫描，`repo_index.invalid_relation` 表示某条关系不符合要求。内部保留第一条出错关系的编号和原错，诊断不公开编号。
 
 ## 合并同一工作区的两份观察
 

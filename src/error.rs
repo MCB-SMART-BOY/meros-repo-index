@@ -3,7 +3,9 @@
 
 use std::{error::Error, io, process::ExitStatus};
 
-use meros::{BindError, CodecError, MerosError, ModelError, SchemaMismatch};
+use meros::{
+    BindError, CodecError, MerosError, ModelError, ObjectId, SchemaMismatch, StrictEdgeError,
+};
 
 use crate::model::{BusinessKey, RelKey};
 
@@ -43,6 +45,7 @@ pub enum Reason {
         key: BusinessKey,
     },
     UnknownSchema,
+    StrictEdge(Option<ObjectId>),
     Store,
     Repository,
     OutsideRepository,
@@ -129,6 +132,12 @@ impl From<MerosError> for Failure {
 impl From<ModelError> for Failure {
     fn from(source: ModelError) -> Self {
         Reason::Store.caused_by(source)
+    }
+}
+
+impl From<StrictEdgeError> for Failure {
+    fn from(source: StrictEdgeError) -> Self {
+        Reason::StrictEdge(source.relation).caused_by(source)
     }
 }
 

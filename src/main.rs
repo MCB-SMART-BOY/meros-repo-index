@@ -40,6 +40,7 @@ fn parse_flags(args: &[String]) -> AppResult<Flags> {
             "--state" => &mut flags.state,
             "--repo" => &mut flags.repo,
             "--out" => &mut flags.out,
+            "" => return Err(Reason::Usage("empty argument").into()),
             _ if arg.starts_with('-') => {
                 return Err(Reason::Usage("unknown option").into());
             }
@@ -76,7 +77,7 @@ fn repo_path(flags: &Flags) -> AppResult<PathBuf> {
     }
 }
 
-fn update_index(repo: &Path, state: &Path) -> AppResult<String> {
+fn update_index(repo: &Path, state: &Path) -> AppResult<(String, bool)> {
     let expected = scan_repo(repo).map_err(|e| e.at(Role::Repo))?;
     let exists =
         prepare_output(state).map_err(|e| Reason::StageOutput.caused_by(e).at(Role::State))?;
@@ -87,10 +88,11 @@ fn update_index(repo: &Path, state: &Path) -> AppResult<String> {
     };
     let stats = apply_expected(&mut store, &expected).map_err(|e| e.at(Role::State))?;
     let counts = state_counts(&store)?;
-    if !exists || stats.changed() {
+    let published = !exists || stats.changed();
+    if published {
         save_state(state, &store).map_err(|e| e.at(Role::State))?;
     }
-    Ok(format!(
+    let receipt = format!(
         "updated state={} store={} revision={} changed={} entities={} facts={} relations={} \
          [+{} ~{} -{} entities; +{} ~{} -{} facts; +{} -{} relations; derived={}]\n",
         state.display(),
@@ -109,7 +111,8 @@ fn update_index(repo: &Path, state: &Path) -> AppResult<String> {
         stats.inserted_relations,
         stats.removed_relations,
         stats.derived_relations,
-    ))
+    );
+    Ok((receipt, published))
 }
 
 const USAGE: &str =
@@ -126,9 +129,13 @@ fn run(cli: &mut Cli, args: &[String]) -> AppResult<Report> {
             let state = required_state(&flags)?;
             let repo = repo_path(&flags)?;
             if operation == "update" {
+                let (receipt, changed) = update_index(&repo, state)?;
                 return Ok(Report::Saved(
-                    update_index(&repo, state)?,
-                    Published::default(),
+                    receipt,
+                    Published {
+                        changed: Some(changed),
+                        cleanup: None,
+                    },
                 ));
             }
             let store = load_state(state)?;
@@ -165,21 +172,25 @@ fn run(cli: &mut Cli, args: &[String]) -> AppResult<Report> {
             if flags.out.is_some() || flags.repo.is_some() {
                 return Err(Reason::Usage("query accepts only --state and a query").into());
             }
-            cli.query = ["summary", "coverage", "checks", "entities", "relations"]
-                .into_iter()
-                .find(|&kind| flags.positional.first().is_some_and(|s| s == kind));
-            let store = load_state(required_state(&flags)?)?;
+            let state = required_state(&flags)?;
+            // Never advise restoring a snapshot until the query itself is valid.
+            let mut load = |kind| {
+                cli.query = Some(kind);
+                load_state(state)
+            };
             let args = flags
                 .positional
                 .iter()
                 .map(String::as_str)
                 .collect::<Vec<_>>();
             let output = match args.as_slice() {
-                ["summary"] => query_summary(&store),
-                ["coverage"] => query_coverage(&store),
-                ["checks"] => query_checks(&store),
-                ["entities", kind @ ..] if kind.len() <= 1 => query_entities(&store, kind.first().copied()),
-                ["relations", schema] => query_relations(&store, schema),
+                ["summary"] => query_summary(&load("summary")?),
+                ["coverage"] => query_coverage(&*load("coverage")?),
+                ["checks"] => query_checks(&*load("checks")?),
+                ["entities", kind @ ..] if kind.len() <= 1 => {
+                    query_entities(&*load("entities")?, kind.first().copied())
+                }
+                ["relations", schema] => query_relations(&*load("relations")?, schema),
                 _ => return Err(Reason::Usage("usage: query --state <path> summary|coverage|checks|entities [kind]|relations <schema>").into()),
             }.map_err(|e| e.at(Role::State))?;
             Ok(Report::Data(output))

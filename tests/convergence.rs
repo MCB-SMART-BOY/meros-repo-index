@@ -438,3 +438,45 @@ fn non_utf8_arguments_report_usage_without_panicking() {
     let report: serde_json::Value = serde_json::from_slice(&output.stderr).unwrap();
     assert_eq!(report["code"], "repo_index.usage");
 }
+
+#[test]
+fn query_validates_usage_before_opening_a_snapshot() {
+    let fixture = Fixture::new("arguments-first");
+    fs::write(fixture.0.join("broken"), b"bad").unwrap();
+    for (state, code) in [
+        ("broken", "repo_index.state_truncated"),
+        ("missing", "repo_index.state_missing"),
+    ] {
+        let run = |suffix: &[&str]| {
+            let mut args = vec!["query", "--state", state];
+            args.extend_from_slice(suffix);
+            fixture.diagnostic(&args)
+        };
+        for invalid in [
+            &[][..],
+            &["PRIVATE"],
+            &["summary", "extra"],
+            &["checks", "extra"],
+            &["coverage", "extra"],
+            &["relations"],
+            &["relations", ""],
+            &["relations", "a", "b"],
+            &["entities", "a", "b"],
+            &["entities", ""],
+        ] {
+            let error = run(invalid);
+            assert_eq!(error["code"], "repo_index.usage", "{state} {invalid:?}");
+            assert_eq!(error["stage"], "arguments");
+            assert_eq!(error["action"], "check_arguments");
+        }
+        for valid in [
+            &["summary"][..],
+            &["entities", "PRIVATE"],
+            &["relations", "PRIVATE"],
+        ] {
+            assert_eq!(run(valid)["code"], code);
+        }
+    }
+    assert_eq!(fixture.read("broken"), b"bad");
+    assert!(!fixture.0.join("missing").exists());
+}

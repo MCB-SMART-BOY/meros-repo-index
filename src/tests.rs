@@ -1260,6 +1260,7 @@ fn failed_reporting_retains_saved_and_unconfirmed_outcomes() {
     let saved = Report::Saved(
         "receipt".into(),
         Published {
+            changed: None,
             cleanup: Some(io::Error::other("PRIVATE cleanup error")),
         },
     );
@@ -1289,5 +1290,73 @@ fn failed_reporting_retains_saved_and_unconfirmed_outcomes() {
             "code":"repo_index.publish", "stage":"publish", "outcome":"unknown",
             "role":"out", "operation":"merge", "action":"verify_output",
         })
+    );
+}
+
+#[test]
+fn saved_update_reports_whether_it_published_when_stdout_fails() {
+    use crate::diagnostic::Cli;
+    let dir = make_fixture("update-receipt");
+    let path = dir.path.join("state");
+    let args = vec![
+        "--state".into(),
+        path.to_str().unwrap().into(),
+        "--repo".into(),
+        dir.path.to_str().unwrap().into(),
+    ];
+    for changed in [true, false] {
+        let mut cli = Cli {
+            json: true,
+            operation: "update",
+            query: None,
+        };
+        let mut stderr = Vec::new();
+        let result = crate::run(&mut cli, &args);
+        let exit = cli.finish(result, &mut [][..], &mut stderr);
+        assert_eq!(exit, std::process::ExitCode::FAILURE);
+        let report: serde_json::Value = serde_json::from_slice(&stderr).unwrap();
+        assert_eq!(report["code"], "repo_index.stdout");
+        assert_eq!(report["outcome"], "saved");
+        assert_eq!(report["changed"], changed);
+        assert!(load_state(&path).is_ok());
+    }
+}
+
+#[test]
+fn strict_reads_keep_the_first_relation_and_original_source() {
+    use crate::error::Failure;
+    use meros::{MerosError, Multiplicity::ZeroOrMore, RoleTarget::Any, StrictEdgeError};
+
+    let mut store = Store::new();
+    let links = Links::new("example", "from", "to");
+    let setup = Failure::from(links.strict_edges(&store).unwrap_err());
+    assert_eq!(setup.reason, Reason::StrictEdge(None));
+    store
+        .register_schema(
+            "example",
+            [("from", Any, ZeroOrMore), ("to", Any, ZeroOrMore)],
+        )
+        .unwrap();
+    let object = store
+        .create_scope([], Provenance::Declared)
+        .unwrap()
+        .object_id();
+    let first = store
+        .insert_relation("example", &[("from", object)], Provenance::Declared)
+        .unwrap();
+    store
+        .insert_relation("example", &[("to", object)], Provenance::Declared)
+        .unwrap();
+    let failure = Failure::from(links.strict_edges(&store).unwrap_err());
+    assert_eq!(failure.reason, Reason::StrictEdge(Some(first.object_id())));
+    let source = failure
+        .source()
+        .unwrap()
+        .downcast_ref::<StrictEdgeError>()
+        .unwrap();
+    assert_eq!(source.relation, Some(first.object_id()));
+    assert!(
+        matches!(source.source().unwrap().downcast_ref::<MerosError>(),
+        Some(MerosError::MissingRole {role, ..}) if role == "to")
     );
 }

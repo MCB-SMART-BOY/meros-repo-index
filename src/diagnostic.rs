@@ -71,6 +71,8 @@ impl Reason {
             FactConflict(_) => ("fact_conflict", "conflicting facts. Check source versions"),
             ProvenanceConflict(_) => ("provenance_conflict", "conflicting relation provenance"),
             MissingEntity { .. } => ("missing_entity", "a relation has a missing endpoint"),
+            StrictEdge(Some(_)) => ("invalid_relation", "cannot import a relation"),
+            StrictEdge(None) => ("relation_scan", "cannot start a relation scan"),
             UnknownSchema => ("unknown_schema", "unknown relation schema"),
             Store => ("store", "index operation failed"),
             Repository => (
@@ -127,6 +129,7 @@ impl Reason {
                 }
             }
             MissingEntity { .. } | Store => ("index", "inspect_index"),
+            StrictEdge(_) => ("read_relations", "check_snapshot"),
             UnknownSchema => ("query", "check_schema"),
             Repository | OutsideRepository | Cargo(_) | Metadata | Git(_) | GitPath
             | TaskRegistry | TaskArguments | Spec | TestSource => ("scan", "check_repository"),
@@ -181,13 +184,15 @@ pub struct Cli {
 }
 
 impl Cli {
-    fn failure(&self, error: &Failure, saved: bool) -> String {
+    fn failure(&self, error: &Failure, saved: Option<&Published>) -> String {
         if !self.json {
             let mut text = match self.query {
                 Some(kind) => format!("error: query {kind}: {error}"),
                 None => format!("error: {}: {error}", self.operation),
             };
-            if saved {
+            if saved.is_some_and(|p| p.changed == Some(false)) {
+                text.push_str(". Snapshot already current. No write needed");
+            } else if saved.is_some() {
                 text.push_str(". Output saved. Do not repeat the write");
             }
             if error.cleanup.is_some() {
@@ -197,7 +202,7 @@ impl Cli {
         }
         let (code, _) = error.reason.description();
         let (stage, action) = error.reason.handling(error.role);
-        let outcome = if saved {
+        let outcome = if saved.is_some() {
             "saved"
         } else if error.reason == Reason::Publish {
             "unknown"
@@ -208,6 +213,9 @@ impl Cli {
             "operation": self.operation, "code": format!("repo_index.{code}"),
             "outcome": outcome, "stage": stage, "action": action,
         });
+        if let Some(changed) = saved.and_then(|p| p.changed) {
+            diagnostic["changed"] = json!(changed);
+        }
         if let Some(kind) = self.query {
             diagnostic["query"] = json!(kind);
         }
@@ -233,9 +241,9 @@ impl Cli {
         mut out: impl Write,
         mut err: impl Write,
     ) -> ExitCode {
-        let (data, saved, cleanup) = match result {
+        let (data, mut saved) = match result {
             Err(error) => {
-                let _ = writeln!(err, "{}", self.failure(&error, false));
+                let _ = writeln!(err, "{}", self.failure(&error, None));
                 return ExitCode::FAILURE;
             }
             Ok(Report::Different(changes)) if self.json => {
@@ -250,22 +258,22 @@ impl Cli {
                 for change in changes {
                     if let Err(e) = writeln!(out, "drift: {change}") {
                         let _ =
-                            writeln!(err, "{}", self.failure(&Reason::Stdout.caused_by(e), false));
+                            writeln!(err, "{}", self.failure(&Reason::Stdout.caused_by(e), None));
                         break;
                     }
                 }
                 return ExitCode::FAILURE;
             }
-            Ok(Report::Data(data)) => (data, false, None),
-            Ok(Report::Saved(data, published)) => (data, true, published.cleanup),
+            Ok(Report::Data(data)) => (data, None),
+            Ok(Report::Saved(data, published)) => (data, Some(published)),
         };
         if let Err(e) = out.write_all(data.as_bytes()).and_then(|()| out.flush()) {
             let mut error = Reason::Stdout.caused_by(e);
-            error.cleanup = cleanup;
-            let _ = writeln!(err, "{}", self.failure(&error, saved));
+            error.cleanup = saved.as_mut().and_then(|p| p.cleanup.take());
+            let _ = writeln!(err, "{}", self.failure(&error, saved.as_ref()));
             return ExitCode::FAILURE;
         }
-        if cleanup.is_some() {
+        if saved.is_some_and(|p| p.cleanup.is_some()) {
             if self.json {
                 let warning = json!({
                     "operation":self.operation, "role":"out", "outcome":"saved",

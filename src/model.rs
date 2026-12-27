@@ -181,6 +181,8 @@ fn load_input(path: &Path, role: Role) -> AppResult<BoundStore> {
 
 #[derive(Debug, Default)]
 pub struct Published {
+    /// For update, whether this operation actually published the snapshot.
+    pub changed: Option<bool>,
     pub cleanup: Option<io::Error>,
 }
 
@@ -230,6 +232,7 @@ fn finish_publish(
             Err(primary)
         }
         Ok(()) => Ok(Published {
+            changed: None,
             cleanup: match mode {
                 Publish::Replace => None,
                 Publish::Create => remove().err(),
