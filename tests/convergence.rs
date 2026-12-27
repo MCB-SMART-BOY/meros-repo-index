@@ -480,3 +480,31 @@ fn query_validates_usage_before_opening_a_snapshot() {
     assert_eq!(fixture.read("broken"), b"bad");
     assert!(!fixture.0.join("missing").exists());
 }
+
+#[test]
+fn help_and_version_work_without_a_workspace_or_snapshot() {
+    let fixture = Fixture::new("discovery");
+    let run = |args: &[&str]| {
+        let output = fixture
+            .command(env!("CARGO_BIN_EXE_meros-repo-index"))
+            .current_dir(&fixture.0)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(output.status.success() && output.stderr.is_empty());
+        String::from_utf8(output.stdout).unwrap()
+    };
+    let help = run(&["--help"]);
+    assert_eq!(help, run(&["--diagnostic-format=json", "-h"]));
+    for option in ["--state", "--repo", "--out", "--diagnostic-format=json"] {
+        assert!(help.contains(option));
+    }
+    let version = format!("meros-repo-index {}\n", env!("CARGO_PKG_VERSION"));
+    assert_eq!(run(&["--version"]), version);
+    assert_eq!(run(&["-V"]), version);
+    assert_eq!(
+        fixture.diagnostic(&["--help", "PRIVATE"])["code"],
+        "repo_index.usage"
+    );
+    assert!(fixture.0.read_dir().unwrap().next().is_none());
+}

@@ -118,6 +118,25 @@ fn update_index(repo: &Path, state: &Path) -> AppResult<(String, bool)> {
 const USAGE: &str =
     "usage: meros-repo-index [--diagnostic-format=json] <update|check|query|export-json|merge> ...";
 
+const HELP: &str = "meros-repo-index [--diagnostic-format=json] <command>
+
+  update --state <file> [--repo <dir>]     Create a snapshot or refresh it from the workspace
+  check --state <file> [--repo <dir>]      Compare a snapshot with the workspace
+  query --state <file> <query>             Read the saved snapshot
+  export-json --state <file> --out <file>  Export records to a separate JSON file
+  merge <left> <right> --out <new-file>    Combine observations from one workspace
+
+Queries
+  summary | coverage | checks | entities [kind] | relations <schema>
+
+Scanning requires Cargo.toml and xtask/tasks.toml in the workspace root.
+Check exits 1 for differences or errors. Put --diagnostic-format=json before
+the command to distinguish repo_index.drift from errors on stderr.
+
+  -h, --help      Show this help
+  -V, --version   Print the installed version
+";
+
 fn run(cli: &mut Cli, args: &[String]) -> AppResult<Report> {
     let operation = cli.operation;
     let flags = parse_flags(args)?;
@@ -234,9 +253,10 @@ fn main() -> ExitCode {
         .next_if(|arg| arg == "--diagnostic-format=json")
         .is_some();
     let command = args.next();
+    let name = command.as_deref().and_then(|arg| arg.to_str());
     let operation = ["update", "check", "query", "merge", "export-json"]
         .into_iter()
-        .find(|&name| command.as_deref().is_some_and(|arg| arg == name))
+        .find(|&operation| name == Some(operation))
         .unwrap_or("cli");
     let mut cli = Cli {
         json,
@@ -249,7 +269,13 @@ fn main() -> ExitCode {
                 .map_err(|_| Reason::Usage("expected UTF-8 arguments").into())
         })
         .collect::<AppResult<Vec<_>>>()
-        .and_then(|args| run(&mut cli, &args));
+        .and_then(|args| match (name, args.as_slice()) {
+            (Some("-h" | "--help"), []) => Ok(Report::Data(HELP.to_owned())),
+            (Some("-V" | "--version"), []) => Ok(Report::Data(
+                concat!("meros-repo-index ", env!("CARGO_PKG_VERSION"), "\n").to_owned(),
+            )),
+            _ => run(&mut cli, &args),
+        });
     cli.finish(result, io::stdout().lock(), io::stderr().lock())
 }
 

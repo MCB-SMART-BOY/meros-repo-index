@@ -27,7 +27,7 @@ const HELP: &str = "cargo xtask <task>
   package        verify the release package against published dependencies
   release-check  require a clean Git tree, run quick and dry-run publication
   smoke          check the CLI on a disposable pair of sample workspaces
-  replay --repo <path> --before <ref> --after <ref> [--bin <file>] [--out <new-dir>]
+  replay --repo <path> --before <ref> --after <ref> [--bin <file>] [--out <new-dir>] [--libmeros <repo>]
                  check two local Meros revisions with conflicting facts";
 
 fn main() {
@@ -110,6 +110,7 @@ fn quick() -> Result<()> {
 struct Options {
     binary: Option<PathBuf>,
     out: Option<PathBuf>,
+    libmeros: Option<PathBuf>,
 }
 
 fn parse_options(args: &[&str]) -> Result<Options> {
@@ -130,6 +131,9 @@ fn parse_options(args: &[&str]) -> Result<Options> {
                 options.binary = Some(file);
             }
             "--out" if options.out.is_none() => options.out = Some(PathBuf::from(value)),
+            "--libmeros" if options.libmeros.is_none() => {
+                options.libmeros = Some(PathBuf::from(value));
+            }
             _ => return Err(Error::other(HELP)),
         }
     }
@@ -149,12 +153,11 @@ fn replay(source: Option<(&str, &str, &str)>, args: &[&str]) -> Result<()> {
         options.binary.as_deref(),
         |path, first| match source {
             Some((repo, before, after)) => {
-                // Both exported Meros checkouts resolve ../libmeros. Use the
-                // development checkout's committed source without its local files.
-                if first {
+                // Some development revisions used a sibling path dependency.
+                if first && let Some(repo) = options.libmeros.as_deref() {
                     let lib = dir.join("libmeros");
                     fs::create_dir(&lib)?;
-                    extract(&workspace_root().join("../libmeros"), "HEAD", &lib)?;
+                    extract(repo, "HEAD", &lib)?;
                 }
                 extract(Path::new(repo), if first { before } else { after }, path)
             }
@@ -430,7 +433,11 @@ mod tests {
     #[test]
     fn accepts_independent_options_and_resolves_binary_before_switching_directory() -> Result<()> {
         let options = parse_options(&[])?;
-        assert!(options.binary.is_none() && options.out.is_none());
+        assert!(options.binary.is_none() && options.out.is_none() && options.libmeros.is_none());
+        assert_eq!(
+            parse_options(&["--libmeros", "source"])?.libmeros,
+            Some(PathBuf::from("source"))
+        );
         for args in [
             ["--bin", "Cargo.toml", "--out", "result"],
             ["--out", "result", "--bin", "Cargo.toml"],
@@ -441,6 +448,8 @@ mod tests {
         }
         for args in [
             &["--bin"][..],
+            &["--libmeros"],
+            &["--libmeros", "a", "--libmeros", "b"],
             &["--bin", "."],
             &["--out", "--bin"],
             &["--out", "a", "--out", "b"],
