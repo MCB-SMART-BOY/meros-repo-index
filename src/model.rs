@@ -1,7 +1,7 @@
 //! Repository objects, their CSR codecs and transactional reconciliation.
 
+use crate::error::{AppResult, Failure, Reason, Role};
 use std::collections::{BTreeMap, BTreeSet};
-use std::error::Error;
 use std::fs;
 use std::io::{self, Write};
 use std::path::Path;
@@ -28,14 +28,9 @@ pub fn relation_schemas() -> [&'static str; 4] {
     RELATIONS.map(Links::schema)
 }
 
-pub type AppResult<T> = Result<T, Box<dyn Error>>;
 pub type BusinessKey = (String, String);
 pub type EntityKey = BusinessKey;
 pub type FactKey = BusinessKey;
-
-pub fn io_error(message: impl Into<String>) -> Box<dyn Error> {
-    Box::new(io::Error::other(message.into()))
-}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct IndexEntity {
@@ -153,9 +148,7 @@ fn require_index_schema(store: &Store) -> AppResult<()> {
     let actual: BTreeSet<_> = store.schemas().collect();
     let expected = BTreeSet::from(relation_schemas());
     if actual != expected {
-        return Err(io_error(format!(
-            "state has unexpected schema set: {actual:?} != {expected:?}"
-        )));
+        return Err(Reason::Schema.into());
     }
     Ok(())
 }
@@ -165,13 +158,30 @@ pub fn store_id() -> Result<StoreId, CodecError> {
 }
 
 pub fn new_state() -> AppResult<BoundStore> {
-    Ok(index_model().bound(store_id()?)?)
+    Ok(index_model().bound(store_id().map_err(|e| Reason::Store.caused_by(e))?)?)
 }
 
 pub fn load_state(path: &Path) -> AppResult<BoundStore> {
-    let bytes = fs::read(path)
-        .map_err(|error| io_error(format!("cannot read state '{}': {error}", path.display())))?;
-    Ok(index_model().recover(&bytes, &store_id()?)?)
+    load_input(path, Role::State)
+}
+
+fn load_input(path: &Path, role: Role) -> AppResult<BoundStore> {
+    let bytes = fs::read(path).map_err(|error| {
+        let reason = match error.kind() {
+            io::ErrorKind::NotFound => Reason::StateMissing,
+            _ => Reason::StateRead,
+        };
+        reason.caused_by(error).at(role)
+    })?;
+    let id = store_id().map_err(|e| Reason::Store.caused_by(e))?;
+    index_model()
+        .recover(&bytes, &id)
+        .map_err(|e| Failure::recover(e).at(role))
+}
+
+#[derive(Debug, Default)]
+pub struct Published {
+    pub cleanup: Option<io::Error>,
 }
 
 enum Publish {
@@ -181,28 +191,51 @@ enum Publish {
 
 // Only unlink a staging file we created. Neither a stale sibling nor a failed
 // write must affect an existing index. Merge must never replace its destination.
-fn publish(path: &Path, bytes: &[u8], mode: Publish) -> AppResult<()> {
-    let mut name = path
-        .file_name()
-        .ok_or_else(|| io_error(format!("invalid output path '{}'", path.display())))?
-        .to_os_string();
+fn publish(path: &Path, bytes: &[u8], mode: Publish) -> AppResult<Published> {
+    let mut name = path.file_name().ok_or(Reason::StageOutput)?.to_os_string();
     let pid = std::process::id();
     name.push(match mode {
         Publish::Replace => format!(".tmp.{pid}"),
         Publish::Create => format!(".merge.{pid}.tmp"),
     });
     let temp = path.with_file_name(name);
-    let mut file = fs::File::create_new(&temp)?;
+    let staging = |e| Reason::StageOutput.caused_by(e);
+    let mut file = fs::File::create_new(&temp).map_err(staging)?;
     let written = file.write_all(bytes).and_then(|()| file.sync_all());
     drop(file);
-    let result = written.and_then(|()| match mode {
-        Publish::Replace => fs::rename(&temp, path),
-        Publish::Create => fs::hard_link(&temp, path),
+    let result = written.map_err(staging).and_then(|()| {
+        match mode {
+            Publish::Replace => fs::rename(&temp, path),
+            Publish::Create => fs::hard_link(&temp, path),
+        }
+        .map_err(|error| {
+            if error.kind() == io::ErrorKind::AlreadyExists {
+                Reason::OutputExists.caused_by(error)
+            } else {
+                Reason::Publish.caused_by(error)
+            }
+        })
     });
-    if result.is_err() || matches!(mode, Publish::Create) {
-        let _ = fs::remove_file(&temp);
+    finish_publish(result, mode, || fs::remove_file(&temp))
+}
+
+fn finish_publish(
+    result: AppResult<()>,
+    mode: Publish,
+    remove: impl FnOnce() -> io::Result<()>,
+) -> AppResult<Published> {
+    match result {
+        Err(mut primary) => {
+            primary.cleanup = remove().err();
+            Err(primary)
+        }
+        Ok(()) => Ok(Published {
+            cleanup: match mode {
+                Publish::Replace => None,
+                Publish::Create => remove().err(),
+            },
+        }),
     }
-    result.map_err(|error| io_error(format!("cannot publish '{}': {error}", path.display())))
 }
 
 // A path like missing/../state.csr may only resolve after mkdir. Never
@@ -233,15 +266,23 @@ fn same_file(state: &Path, out: &Path) -> io::Result<bool> {
 }
 
 pub fn write_json(state: &Path, out: &Path, bytes: &[u8]) -> AppResult<()> {
-    if prepare_output(out)? && same_file(state, out)? {
-        return Err(io_error("JSON output must differ from the input state"));
+    let staging = |e| Reason::StageOutput.caused_by(e);
+    if prepare_output(out).map_err(staging)? && same_file(state, out).map_err(staging)? {
+        return Err(Reason::OutputAlias.into());
     }
-    publish(out, bytes, Publish::Replace)
+    publish(out, bytes, Publish::Replace)?;
+    Ok(())
+}
+
+fn encode(store: &BoundStore) -> AppResult<Vec<u8>> {
+    index_model()
+        .export(store)
+        .map_err(|e| Reason::Encode.caused_by(e))
 }
 
 pub fn save_state(path: &Path, store: &BoundStore) -> AppResult<()> {
-    let bytes = index_model().export(store)?;
-    publish(path, &bytes, Publish::Replace)
+    publish(path, &encode(store)?, Publish::Replace)?;
+    Ok(())
 }
 
 // -- expected state and relation keys ---------------------------------------
@@ -296,10 +337,7 @@ impl Expected {
         };
         if let Some(previous) = self.entities.get(&key) {
             if previous != &entity {
-                return Err(io_error(format!(
-                    "conflicting entity payload for {}:{}",
-                    kind, name
-                )));
+                return Err(Reason::EntityConflict(key).into());
             }
         } else {
             self.entities.insert(key.clone(), entity);
@@ -316,10 +354,7 @@ impl Expected {
         };
         if let Some(previous) = self.facts.get(&key) {
             if previous != &fact {
-                return Err(io_error(format!(
-                    "conflicting fact payload for {}:{}",
-                    subject, kind
-                )));
+                return Err(Reason::FactConflict(key).into());
             }
         } else {
             self.facts.insert(key, fact);
@@ -336,23 +371,21 @@ impl Expected {
     ) -> AppResult<()> {
         let schema = links.schema();
         if !relation_schemas().contains(&schema) {
-            return Err(io_error(format!("unknown index schema '{schema}'")));
+            return Err(Reason::UnknownSchema.into());
         }
         for key in [source, target] {
             if !self.entities.contains_key(key) {
-                return Err(io_error(format!(
-                    "relation '{schema}' references missing entity {}:{}",
-                    key.0, key.1
-                )));
+                return Err(Reason::MissingEntity {
+                    schema,
+                    key: key.clone(),
+                }
+                .into());
             }
         }
         let key = RelKey::new(links, source.clone(), target.clone());
         if let Some(previous) = self.direct.get(&key) {
             if previous.provenance != provenance {
-                return Err(io_error(format!(
-                    "relation '{schema}' from {}:{} to {}:{} has conflicting provenance",
-                    source.0, source.1, target.0, target.1
-                )));
+                return Err(Reason::ProvenanceConflict(Box::new(key)).into());
             }
             return Ok(());
         }
@@ -368,16 +401,16 @@ fn include_observations(expected: &mut Expected, store: &Store) -> AppResult<()>
     let existing = collect_existing(store)?;
     // Within one source an ambiguous key cannot be resolved by union. Update
     // can repair it against the original checkout, preserving the first ID.
-    let unique = |ids: Vec<ObjectId>| match ids.as_slice() {
+    let unique = |ids: Vec<ObjectId>, duplicate: Reason| match ids.as_slice() {
         [id] => Ok(*id),
-        _ => Err(io_error(format!("objects {ids:?} share a business key"))),
+        _ => Err(duplicate),
     };
     for ids in existing.entities.into_values() {
-        let entity = store.get::<IndexEntity>(unique(ids)?)?;
+        let entity = store.get::<IndexEntity>(unique(ids, Reason::DuplicateEntity)?)?;
         expected.add_entity(&entity.kind, &entity.name, &entity.path)?;
     }
     for ids in existing.facts.into_values() {
-        let fact = store.get::<IndexFact>(unique(ids)?)?;
+        let fact = store.get::<IndexFact>(unique(ids, Reason::DuplicateFact)?)?;
         expected.add_fact(&fact.subject, &fact.kind, &fact.value)?;
     }
     for (key, records) in existing.direct {
@@ -398,23 +431,21 @@ fn include_observations(expected: &mut Expected, store: &Store) -> AppResult<()>
                 .iter()
                 .any(|record| store.lineage_of(record.edge.relation).is_none())
         {
-            return Err(io_error("invalid derived dependency in source"));
+            return Err(Reason::InvalidLineage.into());
         }
     }
     Ok(())
 }
 
-pub fn merge_states(left: &Path, right: &Path, out: &Path) -> AppResult<()> {
+pub fn merge_states(left: &Path, right: &Path, out: &Path) -> AppResult<Published> {
     let mut expected = Expected::default();
-    for path in [left, right] {
-        let source = load_state(path)?;
-        include_observations(&mut expected, &source)
-            .map_err(|error| io_error(format!("cannot merge '{}': {error}", path.display())))?;
+    for (path, role) in [(left, Role::Left), (right, Role::Right)] {
+        let source = load_input(path, role)?;
+        include_observations(&mut expected, &source).map_err(|e| e.at(role))?;
     }
     let mut merged = new_state()?;
     apply_expected(&mut merged, &expected)?;
-    let bytes = index_model().export(&merged)?;
-    publish(out, &bytes, Publish::Create)
+    publish(out, &encode(&merged)?, Publish::Create).map_err(|e| e.at(Role::Out))
 }
 
 pub fn transitive_rule() -> AlgebraicAnnotation {
@@ -492,26 +523,20 @@ pub struct ExistingState {
 pub fn collect_existing(store: &Store) -> AppResult<ExistingState> {
     require_index_schema(store)?;
     if store.object_ids().into_iter().any(|id| store.is_scope(id)) {
-        return Err(io_error("unsupported repository index containing scopes"));
+        return Err(Reason::Scope.into());
     }
     let mut state = ExistingState::default();
     for row in ENTITY.iter(store) {
         let (id, entity) = row?;
         if store.provenance_of(id) != Some(Provenance::Observed) {
-            return Err(io_error(format!(
-                "unobserved entity {}:{}",
-                entity.kind, entity.name
-            )));
+            return Err(Reason::UnobservedEntity.into());
         }
         state.entities.entry(entity.key()).or_default().push(id);
     }
     for row in FACT.iter(store) {
         let (id, fact) = row?;
         if store.provenance_of(id) != Some(Provenance::Observed) {
-            return Err(io_error(format!(
-                "unobserved fact {}:{}",
-                fact.subject, fact.kind
-            )));
+            return Err(Reason::UnobservedFact.into());
         }
         let key = fact.key();
         state.facts.entry(key).or_default().push(id);
@@ -669,11 +694,9 @@ pub fn apply_expected(store: &mut BoundStore, expected: &Expected) -> AppResult<
                 continue;
             }
             let resolve = |entity: &EntityKey| {
-                entity_ids.id(entity).ok_or_else(|| {
-                    io_error(format!(
-                        "relation '{}' references missing entity {}:{}",
-                        key.schema, entity.0, entity.1
-                    ))
+                entity_ids.id(entity).ok_or_else(|| Reason::MissingEntity {
+                    schema: key.schema,
+                    key: entity.clone(),
                 })
             };
             let (source, target) = key.endpoints(relation.links);
@@ -692,4 +715,84 @@ pub fn apply_expected(store: &mut BoundStore, expected: &Expected) -> AppResult<
         Ok(stats)
     })?;
     Ok(result.value)
+}
+
+#[cfg(test)]
+mod publication {
+    use super::*;
+    use crate::diagnostic::{Cli, Report};
+    use std::{error::Error, process::ExitCode};
+
+    #[test]
+    fn cleanup_never_overrides_publication_or_the_primary_failure() {
+        let cli = Cli {
+            json: true,
+            operation: "merge",
+            query: None,
+        };
+        for published in [true, false] {
+            for denied in [true, false] {
+                let primary = if published {
+                    Ok(())
+                } else {
+                    Err(Reason::OutputExists
+                        .caused_by(io::Error::from(io::ErrorKind::AlreadyExists)))
+                };
+                let mut attempts = 0;
+                let result = finish_publish(primary, Publish::Create, || {
+                    attempts += 1;
+                    if denied {
+                        Err(io::ErrorKind::PermissionDenied.into())
+                    } else {
+                        Ok(())
+                    }
+                });
+                assert_eq!(attempts, 1);
+                let cleanup = match &result {
+                    Ok(receipt) => &receipt.cleanup,
+                    Err(error) => {
+                        let source = error.source().unwrap().downcast_ref::<io::Error>().unwrap();
+                        assert_eq!(source.kind(), io::ErrorKind::AlreadyExists);
+                        &error.cleanup
+                    }
+                };
+                assert_eq!(
+                    cleanup.as_ref().map(io::Error::kind),
+                    denied.then_some(io::ErrorKind::PermissionDenied)
+                );
+                let mut out = Vec::new();
+                let mut err = Vec::new();
+                let exit = cli.finish(
+                    result.map(|p| Report::Saved("done".into(), p)),
+                    &mut out,
+                    &mut err,
+                );
+                assert_eq!(
+                    exit,
+                    if published {
+                        ExitCode::SUCCESS
+                    } else {
+                        ExitCode::FAILURE
+                    }
+                );
+                assert_eq!(out.is_empty(), !published);
+                if published && !denied {
+                    assert!(err.is_empty());
+                    continue;
+                }
+                let report: serde_json::Value = serde_json::from_slice(&err).unwrap();
+                if published {
+                    assert_eq!(report["outcome"], "saved");
+                    assert_eq!(report["code"], "repo_index.cleanup");
+                } else {
+                    assert_eq!(report["outcome"], "failed");
+                    assert_eq!(report["code"], "repo_index.output_exists");
+                    assert_eq!(
+                        report.get("warning").and_then(|v| v.as_str()),
+                        denied.then_some("repo_index.cleanup")
+                    );
+                }
+            }
+        }
+    }
 }

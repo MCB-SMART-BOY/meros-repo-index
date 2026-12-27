@@ -6,10 +6,10 @@ use std::fmt::Write as _;
 use meros::{AlgebraicAnnotation, BoundStore, MerosError, ObjectId, Store};
 use serde_json::{Value, json};
 
+use crate::error::{AppResult, Reason};
 use crate::model::{
-    AppResult, BusinessKey, CHECKED_BY, ENTITY, Expected, FACT, IndexEntity, RELATIONS, RecordIds,
-    STORE_ID, VALIDATES, collect_existing, expected_derived_keys, index_edges, io_error,
-    relation_schemas,
+    BusinessKey, CHECKED_BY, ENTITY, Expected, FACT, IndexEntity, RELATIONS, RecordIds, RelKey,
+    STORE_ID, VALIDATES, collect_existing, expected_derived_keys, index_edges, relation_schemas,
 };
 
 #[derive(Default)]
@@ -212,7 +212,7 @@ pub fn query_entities(store: &Store, kind_filter: Option<&str>) -> AppResult<Str
 
 pub fn query_relations(store: &Store, schema: &str) -> AppResult<String> {
     if store.schema(schema).is_none() {
-        return Err(io_error(format!("unknown schema '{schema}'")));
+        return Err(Reason::UnknownSchema.into());
     }
     let links = RELATIONS.into_iter().find(|links| links.schema() == schema);
     let ids: Vec<_> = match links {
@@ -363,143 +363,124 @@ pub fn export_json(store: &BoundStore) -> AppResult<Value> {
     }))
 }
 
-fn check_records<T: std::fmt::Debug + Eq + Send + Sync + 'static>(
+// Business keys remain available for local comparison. Rendering a check
+// result never needs either side's payload.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Record {
+    Entity(BusinessKey),
+    Fact(BusinessKey),
+    Relation(Box<RelKey>),
+    Derived(Box<RelKey>),
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum Drift {
+    Missing(Record),
+    Duplicate(Record, usize),
+    Changed(Record),
+    Unexpected(Record),
+    Provenance(Box<RelKey>),
+    Lineage(Box<RelKey>),
+    Revision,
+}
+
+fn check_records<T: Eq + Send + Sync + 'static>(
     store: &Store,
-    label: &str,
+    record: fn(BusinessKey) -> Record,
     records: &RecordIds,
     expected: &BTreeMap<BusinessKey, T>,
-    drift: &mut Vec<String>,
+    drift: &mut Vec<Drift>,
 ) -> AppResult<()> {
     for (key, ids) in records {
         if ids.len() != 1 {
-            drift.push(format!(
-                "duplicate {label} {}:{} count={}",
-                key.0,
-                key.1,
-                ids.len()
-            ));
+            drift.push(Drift::Duplicate(record(key.clone()), ids.len()));
         }
     }
     for (key, value) in expected {
         let Some(ids) = records.get(key) else {
-            drift.push(format!("missing {label} {}:{}", key.0, key.1));
+            drift.push(Drift::Missing(record(key.clone())));
             continue;
         };
-        let actual = store.get::<T>(ids[0])?;
-        if actual != value {
-            drift.push(format!(
-                "{label} payload differs for {}:{}: actual={actual:?} expected={value:?}",
-                key.0, key.1,
-            ));
+        if store.get::<T>(ids[0])? != value {
+            drift.push(Drift::Changed(record(key.clone())));
         }
     }
     for key in records.keys() {
         if !expected.contains_key(key) {
-            drift.push(format!("unexpected {label} {}:{}", key.0, key.1));
+            drift.push(Drift::Unexpected(record(key.clone())));
         }
     }
     Ok(())
 }
 
-pub fn check_drift(store: &BoundStore, expected: &Expected) -> AppResult<Vec<String>> {
+pub fn check_drift(store: &BoundStore, expected: &Expected) -> AppResult<Vec<Drift>> {
     let mut drift = Vec::new();
     if store.store_id().as_bytes() != STORE_ID.as_bytes() {
-        drift.push(format!("store_id differs from '{STORE_ID}'"));
-    }
-    let actual_schemas: BTreeSet<_> = store.schemas().collect();
-    let expected_schemas = BTreeSet::from(relation_schemas());
-    if actual_schemas != expected_schemas {
-        drift.push(format!(
-            "schema set differs: actual={actual_schemas:?} expected={expected_schemas:?}"
-        ));
-        return Ok(drift);
+        return Err(Reason::StateIdentity.into());
     }
     let existing = collect_existing(store)?;
-
     check_records(
         store,
-        "entity",
+        Record::Entity,
         &existing.entities,
         &expected.entities,
         &mut drift,
     )?;
-    check_records(store, "fact", &existing.facts, &expected.facts, &mut drift)?;
+    check_records(
+        store,
+        Record::Fact,
+        &existing.facts,
+        &expected.facts,
+        &mut drift,
+    )?;
 
     for (key, expected_relation) in &expected.direct {
-        match existing.direct.get(key) {
-            None => drift.push(format!(
-                "missing relation '{}' bindings={:?}",
-                key.schema, key.bindings
-            )),
-            Some(records) => {
-                if records.len() != 1 {
-                    drift.push(format!(
-                        "duplicate relation '{}' bindings={:?} count={}",
-                        key.schema,
-                        key.bindings,
-                        records.len()
-                    ));
-                }
-                let matching = records
-                    .iter()
-                    .any(|record| record.provenance == expected_relation.provenance);
-                if !matching {
-                    drift.push(format!(
-                        "relation '{}' bindings={:?} provenance differs",
-                        key.schema, key.bindings
-                    ));
-                }
-            }
+        let record = || Record::Relation(Box::new(key.clone()));
+        let Some(records) = existing.direct.get(key) else {
+            drift.push(Drift::Missing(record()));
+            continue;
+        };
+        if records.len() != 1 {
+            drift.push(Drift::Duplicate(record(), records.len()));
+        }
+        if !records
+            .iter()
+            .any(|record| record.provenance == expected_relation.provenance)
+        {
+            drift.push(Drift::Provenance(Box::new(key.clone())));
         }
     }
     for key in existing.direct.keys() {
         if !expected.direct.contains_key(key) {
-            drift.push(format!(
-                "unexpected relation '{}' bindings={:?}",
-                key.schema, key.bindings
-            ));
+            drift.push(Drift::Unexpected(Record::Relation(Box::new(key.clone()))));
         }
     }
 
     let expected_derived = expected_derived_keys(expected);
-    let revision = store.revision().as_u64();
     for key in &expected_derived {
-        match existing.derived.get(key) {
-            None => drift.push(format!(
-                "missing derived relation '{}' bindings={:?}",
-                key.schema, key.bindings
-            )),
-            Some(records) => {
-                if records.len() != 1 {
-                    drift.push(format!(
-                        "duplicate derived relation '{}' bindings={:?} count={}",
-                        key.schema,
-                        key.bindings,
-                        records.len()
-                    ));
-                }
-                for record in records {
-                    if !record.has_live_lineage(store) {
-                        drift.push(format!(
-                            "derived relation '{}' bindings={:?} has invalid or missing lineage",
-                            key.schema, key.bindings
-                        ));
-                    }
-                }
+        let record = || Record::Derived(Box::new(key.clone()));
+        let Some(records) = existing.derived.get(key) else {
+            drift.push(Drift::Missing(record()));
+            continue;
+        };
+        if records.len() != 1 {
+            drift.push(Drift::Duplicate(record(), records.len()));
+        }
+        for relation in records {
+            if !relation.has_live_lineage(store) {
+                drift.push(Drift::Lineage(Box::new(key.clone())));
             }
         }
     }
     for key in existing.derived.keys() {
         if !expected_derived.contains(key) {
-            drift.push(format!(
-                "unexpected derived relation '{}' bindings={:?}",
-                key.schema, key.bindings
-            ));
+            drift.push(Drift::Unexpected(Record::Derived(Box::new(key.clone()))));
         }
     }
-
-    if revision == 0 && (!expected.entities.is_empty() || !expected.direct.is_empty()) {
-        drift.push("revision is 0 for a non-empty indexed state".to_owned());
+    if store.revision().as_u64() == 0
+        && (!expected.entities.is_empty() || !expected.direct.is_empty())
+    {
+        drift.push(Drift::Revision);
     }
     Ok(drift)
 }

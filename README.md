@@ -4,9 +4,29 @@
 
 **先运行一次 `update`，之后可直接查询保存的快照。** 索引使用 [Meros](https://github.com/MCB-SMART-BOY/meros) 的内存 Store 和 CSR v1 快照。运行查询无需启动服务。
 
-## 用 Meros 仓库试一次
+## 从开发源码运行
 
-准备最新 stable 通道的 Rust、Cargo 和 Git。以下命令使用 rustup 选择稳定版，并检出 [Meros 0.4.6 的发行提交](https://github.com/MCB-SMART-BOY/meros/commit/20e9817d89e85a62a034b450446519b811e494ad)，便于复核结果。若从本仓库源码安装，先在仓库根目录运行 `cargo +stable install --path . --locked`，再从下面的 `git init` 开始。
+本地开发版本 **0.3.0** 使用同级检出的三个 Git 仓库。将本仓库、[meros](https://github.com/MCB-SMART-BOY/meros) 的 `master`、[libmeros](https://github.com/MCB-SMART-BOY/libmeros) 的 `main` 放到同一父目录，确保检出中已包含下列开发版本。只下载本仓库无法构建本版。
+
+```text
+parent/
+  libmeros/             0.2.0
+  meros/                crates/meros 0.5.0 与 crates/mechanisms/meros-dag 0.2.0
+  meros-repo-index/     从这里执行以下命令
+```
+
+```sh
+cargo +stable metadata --format-version 1 --locked > /dev/null
+cargo +stable xtask ci
+cargo +stable run --locked -- update --repo ../meros --state target/sample.csr
+cargo +stable run --locked -- --diagnostic-format=json query --state target/sample.csr summary
+```
+
+开发检查从同级源码编译。锁文件记录路径包的版本，复现实验还需同时记录三个仓库的提交。外部依赖已缓存时，可设 `CARGO_NET_OFFLINE=true` 离线运行。下文的 `meros-repo-index` 可用 `cargo +stable run --locked --` 替代。
+
+## 用历史发行版试一次
+
+以下示例只使用已发行的 0.2.4，未提供新版诊断选项。准备最新 stable 通道的 Rust、Cargo 和 Git。在单独的空目录中检出 [Meros 0.4.6 的发行提交](https://github.com/MCB-SMART-BOY/meros/commit/20e9817d89e85a62a034b450446519b811e494ad)，便于复核结果。
 
 ```sh
 cargo +stable install meros-repo-index --version '=0.2.4' --locked
@@ -40,6 +60,33 @@ ok store=meros-repo-index-v1 revision=8 entities=258 facts=14 relations=134
 
 每份工作区使用单独的状态文件，同一时间只让一个进程写入。导出 JSON 时另选文件名。程序拒绝让 JSON 输出覆盖输入快照，在 Unix 上也会检查硬链接。更新和导出都先在同目录独占创建临时文件，写入并同步成功后再替换目标。重要快照请另存备份，遇到截断文件时可恢复备份，或指定新文件重新建档。
 
+## 判断差异、错误与输出状态
+
+0.3.0 的默认文本用操作和输入位置定位错误，保留 `check` 的 `drift:` 标准输出和退出码 1。差异行只说明记录类别与变化，不打印事实值、路径和业务键。要在本机核对内容，可另行使用 `query` 或将两份索引分别导出为 JSON。
+
+供程序使用时，将 `--diagnostic-format=json` 放在子命令之前。成功时保留原有的标准输出格式。失败时返回 1，标准错误包含一行 JSON，参数值、文件名、载荷与原始错误链不进入诊断。成功的查询和导出仍然是本地数据，分享前应自行审阅。
+
+```sh
+meros-repo-index --diagnostic-format=json query --state cut.csr summary
+meros-repo-index --diagnostic-format=json merge left.csr right.csr --out combined.csr
+```
+
+一字节的 `cut.csr` 和两份同键事实值不同的索引分别产生以下诊断。程序应读字段，字段顺序不作保证。
+
+```json
+{"code":"repo_index.state_truncated","operation":"query","query":"summary","stage":"recover","role":"state","outcome":"failed","action":"restore_or_rebuild"}
+{"code":"repo_index.fact_conflict","operation":"merge","stage":"merge","role":"right","outcome":"failed","action":"compare_inputs"}
+```
+
+| 结果 | 处置 |
+| --- | --- |
+| `different` | `check` 确认有差异。JSON 模式下标准输出为空，标准错误一行 `repo_index.drift` 和差异条数 `count`，退出 1。先核对检出和快照。含扩展关系的索引仍可查询，`check` 会报告不兼容 |
+| `failed` | 根据 `code`、`stage` 和 `action` 处理。缺档为 `repo_index.state_missing`，版本或身份不符分别为 `repo_index.state_version`、`repo_index.state_identity`。截断时保留原档，恢复备份或另名重建 |
+| `unknown` | 在替换或链接目标时未能确认结果。先核对目标，避免重复写入 |
+| `saved` | 文件已保存。单独清理临时文件失败时，`repo_index.cleanup` 为告警，退出 0。若打印回执失败，`repo_index.stdout` 返回 1，仍注明已保存。主错误和清理失败并存时，`warning` 单列清理告警 |
+
+`role` 指出现问题的输入或输出位置，可取 `state`、`left`、`right`、`repo` 或 `out`。合并读到右侧才发现冲突时，两份快照都需要复核。查询仅回传已识别的 `query` 种类。关系声明的目标类型与基数错误分别为 `repo_index.schema_target` 和 `repo_index.schema_multiplicity`，`schema_role` 指模型要求的角色。
+
 ## 合并同一工作区的两份观察
 
 两次局部扫描分别保存在 `left.csr` 和 `right.csr` 时，可以合并它们，找出跨两份索引才能推导出的依赖。输出目录须存在，目标文件须为新文件。
@@ -69,7 +116,9 @@ meros-repo-index check --repo meros --state combined.csr
 
 ## 升级已有索引
 
-0.2.4 可以直接读取 0.1.0 到 0.2.3 的 CSR v1 存档。Store 身份仍为 `meros-repo-index-v1`，JSON 格式仍为 `meros-repo-index-export-v1`。[Cargo.lock](Cargo.lock) 锁定 crates.io 正式包 `meros 0.4.6`、`libmeros 0.1.3` 和 `meros-dag 0.1.2`。
+0.3.0 沿用 CSR v1、原 Store 身份和 JSON 导出格式。以下为 0.2.4 的历史兼容实测。
+
+0.2.4 可以直接读取 0.1.0 到 0.2.3 的 CSR v1 存档。Store 身份仍为 `meros-repo-index-v1`，JSON 格式仍为 `meros-repo-index-export-v1`。0.2.4 的发行锁使用 crates.io 正式包 `meros 0.4.6`、`libmeros 0.1.3` 和 `meros-dag 0.1.2`。
 
 **先保留原档，再用副本核对差异。** 下面以同一份 Meros 检出为例。先查看 `check` 输出，确认差异符合预期后再执行更新和复查。
 
@@ -110,28 +159,32 @@ meros-repo-index query --state upgrade.csr checks
 
 仓库通过 [rust-toolchain.toml](rust-toolchain.toml) 选择 Rust 的 `stable` 通道，使用 rustfmt 和 Clippy。使用 rustup 时可先运行 `rustup update stable` 更新到最新稳定版。[CI](.github/workflows/ci.yml) 安装 stable 及这两个组件，执行 `cargo +stable xtask ci`。
 
-[根工作区](Cargo.toml) 包含命令行工具和只使用标准库的 [xtask](xtask/Cargo.toml)，共享 Rust 2024 edition 和根目录的 `Cargo.lock`。默认成员是 `meros-repo-index`，`cargo build --locked` 构建产品，`cargo test --workspace --locked` 测试两个成员。xtask 只随完整仓库源码提供，已从 crates.io 发行包中排除。在仓库根目录运行 `cargo xtask help` 查看工程任务。
+[根工作区](Cargo.toml) 包含命令行工具和复验工具 [xtask](xtask/Cargo.toml)，共享 Rust 2024 edition、`serde_json` 和根目录的 `Cargo.lock`。默认成员是 `meros-repo-index`，`cargo build --locked` 构建产品，`cargo test --workspace --locked` 测试两个成员。xtask 只随完整仓库源码提供，已从 crates.io 发行包中排除。在仓库根目录运行 `cargo xtask help` 查看工程任务。
 
 | 命令 | 检查内容 |
 | --- | --- |
-| `cargo xtask smoke` | 用两个临时样本运行下文的 CLI 复验，无需另一个仓库 |
+| `cargo xtask build`、`cargo xtask check`、`cargo xtask test` | 分别构建产品、检查工作区全部目标和运行工作区测试，都使用 `--locked` |
+| `cargo xtask smoke` | 用两个临时样本运行下文的 CLI 复验，无需指定历史提交 |
 | `cargo xtask quick` | 检查整个工作区的格式，对所有目标运行 Clippy，再运行工作区测试和 `smoke` |
-| `cargo xtask ci` | 在 `quick` 通过后运行 `cargo package --package meros-repo-index --locked`，与 GitHub Actions 一致 |
+| `cargo xtask ci` | 完整解析锁定依赖图，再运行 `quick`。GitHub Actions 并排检出三个源码仓后执行 |
+| `cargo xtask package` | 运行 `cargo package --package meros-repo-index --locked`，按注册表依赖验证发行包 |
 | `cargo xtask release-check` | 要求 Git 工作树干净，运行 `quick`，再由 `cargo publish --package meros-repo-index --dry-run --locked` 打包并编译验证，不会上传 |
 
-要复验真实的版本升级，请准备 Git、tar 和同时包含 `v0.4.5` 标签和 0.4.6 发行提交的本地 Meros 仓库。开头的浅检出只有一个提交，复验时请使用完整克隆并按实际位置调整 `--repo`。
+当前开发依赖尚未全部发行。正式打包和发布预演要求注册表中已存在相应的新版本。先核验并提供 libmeros 和 meros-dag，再提供 meros，最后验证本工具。开发检查通过只说明本地源码组合可用。
+
+要复验真实的版本升级，请准备 Git、tar 和同时包含 `v0.4.5` 标签和 0.4.6 发行提交的本地 Meros 仓库。还需保留同级 `libmeros` Git 检出。历史示例中的浅检出只有一个提交，复验时请使用完整克隆并按实际位置调整 `--repo`。
 
 ```sh
 cargo xtask replay --repo ../meros --before v0.4.5 --after 20e9817d89e85a62a034b450446519b811e494ad
 ```
 
-`replay` 用 `git archive` 将两个提交解到临时目录，各自建档并运行 `check`。它要求直接合并时出现同键事实值冲突（这两个版本的冲突项是 `package:meros:version`），同时验证两个输入不变且没有产生输出。换用没有事实冲突的两个提交时，复验会失败。
+`replay` 用 `git archive` 将两个 Meros 提交和同级 libmeros 的 `HEAD` 解到临时目录，供新版工程解析相对路径。随后分别建档并运行 `check`。它要求直接合并时出现同键事实值冲突（这两个版本的冲突项是 `package:meros:version`），同时验证两个输入不变且没有产生输出。换用没有事实冲突的两个提交时，复验会失败。
 
 随后将旧索引副本更新到新版本，并重复更新一次确认 CSR 内容没有变化。程序先将增量索引和它自身合并，再与全新索引按两个顺序合并。三次产生的 CSR 和 JSON 都应与全新建档逐字节相同。单独合并增量索引可以发现仅靠另一份输入补齐的遗漏。复验还会核对 `coverage`、`checks` 及实体的类型、名称和路径。
 
-该命令不切换分支，不读写已有的 `.meros`，也不会自动在 CI 中访问其他仓库。
+该命令不切换分支，不读写已有的 `.meros`。日常 CI 只回放临时样本。
 
-对比两份构建时，可追加 `--bin <文件>` 直接执行指定程序，或追加 `--out <新目录>` 留下复验结果。两个选项可单独使用，相对路径从调用目录解析。
+两份构建都需要支持新版 JSON 诊断，复验会解析并核对冲突原因、输入侧、退出码与空标准输出。对比时可追加 `--bin <文件>` 直接执行指定程序，或追加 `--out <新目录>` 留下复验结果。两个选项可单独使用，相对路径从调用目录解析。
 
 ```sh
 cargo build --locked

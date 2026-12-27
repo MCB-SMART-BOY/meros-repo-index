@@ -10,9 +10,8 @@ use std::process::Command;
 use meros::Provenance;
 use serde_json::Value;
 
-use crate::model::{
-    AppResult, CHECKED_BY, CONTAINS, DEPENDS_ON, EntityKey, Expected, VALIDATES, io_error,
-};
+use crate::error::{AppResult, Reason};
+use crate::model::{CHECKED_BY, CONTAINS, DEPENDS_ON, EntityKey, Expected, VALIDATES};
 
 #[derive(Clone, Debug)]
 struct RawTarget {
@@ -37,19 +36,10 @@ fn relative_path(repo: &Path, path: &Path) -> AppResult<String> {
     } else {
         repo.join(path)
     };
-    let canonical = candidate.canonicalize().map_err(|error| {
-        io_error(format!(
-            "cannot resolve path '{}': {error}",
-            candidate.display()
-        ))
-    })?;
-    let relative = canonical.strip_prefix(repo).map_err(|_| {
-        io_error(format!(
-            "path '{}' lies outside repository '{}'",
-            canonical.display(),
-            repo.display()
-        ))
-    })?;
+    let canonical = candidate.canonicalize()?;
+    let relative = canonical
+        .strip_prefix(repo)
+        .map_err(|e| Reason::OutsideRepository.caused_by(e))?;
     Ok(relative
         .components()
         .map(|part| part.as_os_str().to_string_lossy())
@@ -68,74 +58,50 @@ fn load_metadata(repo: &Path) -> AppResult<Vec<RawPackage>> {
         .current_dir(repo)
         .args(["metadata", "--no-deps", "--format-version", "1"])
         .output()
-        .map_err(|error| io_error(format!("failed to spawn cargo metadata: {error}")))?;
+        .map_err(|e| Reason::Metadata.caused_by(e))?;
     if !output.status.success() {
-        return Err(io_error(format!(
-            "cargo metadata failed ({}): {}",
-            output.status,
-            String::from_utf8_lossy(&output.stderr).trim()
-        )));
+        return Err(Reason::Cargo(output.status).into());
     }
     let root: Value = serde_json::from_slice(&output.stdout)
-        .map_err(|error| io_error(format!("invalid cargo metadata JSON: {error}")))?;
-    let members: BTreeSet<&str> = root["workspace_members"]
+        .map_err(|error| Reason::Metadata.caused_by(error))?;
+    let mut members: BTreeSet<&str> = root["workspace_members"]
         .as_array()
-        .ok_or_else(|| io_error("cargo metadata has no workspace_members array"))?
+        .ok_or(Reason::Metadata)?
         .iter()
-        .filter_map(Value::as_str)
-        .collect();
-    let packages = root["packages"]
-        .as_array()
-        .ok_or_else(|| io_error("cargo metadata has no packages array"))?;
+        .map(Value::as_str)
+        .collect::<Option<_>>()
+        .ok_or(Reason::Metadata)?;
+    let packages = root["packages"].as_array().ok_or(Reason::Metadata)?;
     let mut result = Vec::new();
     for package in packages {
-        let id = package["id"]
-            .as_str()
-            .ok_or_else(|| io_error("cargo package has no id"))?;
-        if !members.contains(id) {
+        let id = package["id"].as_str().ok_or(Reason::Metadata)?;
+        if !members.remove(id) {
             continue;
         }
-        let name = package["name"]
-            .as_str()
-            .ok_or_else(|| io_error("cargo package has no name"))?
-            .to_owned();
+        let name = package["name"].as_str().ok_or(Reason::Metadata)?.to_owned();
         let version = package["version"]
             .as_str()
-            .ok_or_else(|| io_error(format!("package '{name}' has no version")))?
+            .ok_or(Reason::Metadata)?
             .to_owned();
-        let manifest = package["manifest_path"]
-            .as_str()
-            .ok_or_else(|| io_error(format!("package '{name}' has no manifest_path")))?;
+        let manifest = package["manifest_path"].as_str().ok_or(Reason::Metadata)?;
         let manifest_path = relative_path(repo, Path::new(manifest))?;
         let mut dependencies = BTreeSet::new();
-        if let Some(entries) = package["dependencies"].as_array() {
-            for entry in entries {
-                if let Some(dep_name) = entry["name"].as_str() {
-                    dependencies.insert(dep_name.to_owned());
-                }
-            }
+        for entry in package["dependencies"].as_array().ok_or(Reason::Metadata)? {
+            let dep_name = entry["name"].as_str().ok_or(Reason::Metadata)?;
+            dependencies.insert(dep_name.to_owned());
         }
         let mut targets = Vec::new();
-        let target_entries = package["targets"]
-            .as_array()
-            .ok_or_else(|| io_error(format!("package '{name}' has no targets")))?;
-        for target in target_entries {
-            let target_name = target["name"]
-                .as_str()
-                .ok_or_else(|| io_error(format!("package '{name}' target has no name")))?
-                .to_owned();
+        for target in package["targets"].as_array().ok_or(Reason::Metadata)? {
+            let target_name = target["name"].as_str().ok_or(Reason::Metadata)?.to_owned();
             let kinds: Vec<&str> = target["kind"]
                 .as_array()
-                .ok_or_else(|| io_error(format!("target '{target_name}' has no kind")))?
+                .ok_or(Reason::Metadata)?
                 .iter()
-                .filter_map(Value::as_str)
-                .collect();
-            if kinds.is_empty() {
-                return Err(io_error(format!("target '{target_name}' has empty kind")));
-            }
-            let src = target["src_path"]
-                .as_str()
-                .ok_or_else(|| io_error(format!("target '{target_name}' has no src_path")))?;
+                .map(Value::as_str)
+                .collect::<Option<_>>()
+                .filter(|v: &Vec<_>| !v.is_empty())
+                .ok_or(Reason::Metadata)?;
+            let src = target["src_path"].as_str().ok_or(Reason::Metadata)?;
             let path = relative_path(repo, Path::new(src))?;
             targets.push(RawTarget {
                 name: target_name,
@@ -152,6 +118,9 @@ fn load_metadata(repo: &Path) -> AppResult<Vec<RawPackage>> {
             dependencies,
             targets,
         });
+    }
+    if !members.is_empty() {
+        return Err(Reason::Metadata.into());
     }
     result.sort_by(|a, b| a.name.cmp(&b.name));
     Ok(result)
@@ -178,8 +147,7 @@ fn list_files(repo: &Path) -> AppResult<Vec<String>> {
             .split(|byte| *byte == 0)
             .filter(|p| !p.is_empty())
         {
-            let path = std::str::from_utf8(part)
-                .map_err(|_| io_error("git ls-files returned a non-UTF-8 path"))?;
+            let path = std::str::from_utf8(part).map_err(|e| Reason::GitPath.caused_by(e))?;
             if path.starts_with(".meros/") {
                 continue;
             }
@@ -189,18 +157,14 @@ fn list_files(repo: &Path) -> AppResult<Vec<String>> {
                 Ok(meta) if meta.is_file() => files.push(path.to_owned()),
                 Ok(_) => {}
                 Err(e) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => {}
-                Err(e) => return Err(io_error(format!("cannot inspect '{path}': {e}"))),
+                Err(e) => return Err(e.into()),
             }
         }
     } else if repo.join(".git").try_exists()? {
         // A broken Git index must not silently change the file selection
         // policy to include ignored files from a recursive walk.
-        let output = git.map_err(|e| io_error(format!("failed to spawn git ls-files: {e}")))?;
-        return Err(io_error(format!(
-            "git ls-files failed ({}): {}",
-            output.status,
-            String::from_utf8_lossy(&output.stderr).trim()
-        )));
+        let output = git?;
+        return Err(Reason::Git(output.status).into());
     } else {
         walk_files(repo, repo, &mut files)?;
     }
@@ -226,9 +190,9 @@ fn walk_files(repo: &Path, dir: &Path, out: &mut Vec<String>) -> AppResult<()> {
             }
             walk_files(repo, &path, out)?;
         } else if file_type.is_file() {
-            let relative = path.strip_prefix(repo).map_err(|_| {
-                io_error(format!("path '{}' escaped repository root", path.display()))
-            })?;
+            let relative = path
+                .strip_prefix(repo)
+                .map_err(|e| Reason::OutsideRepository.caused_by(e))?;
             out.push(
                 relative
                     .components()
@@ -306,15 +270,9 @@ impl<'a> Selection<'a> {
 }
 
 pub fn scan_repo(repo: &Path) -> AppResult<Expected> {
-    if !repo.is_dir() {
-        return Err(io_error(format!(
-            "repository path '{}' is not a directory",
-            repo.display()
-        )));
-    }
     let repo = repo.canonicalize()?;
-    if !repo.join("Cargo.toml").is_file() {
-        return Err(io_error("repository root has no Cargo.toml"));
+    if !fs::metadata(&repo)?.is_dir() || !fs::metadata(repo.join("Cargo.toml"))?.is_file() {
+        return Err(Reason::Repository.into());
     }
     let packages = load_metadata(&repo)?;
     let files = list_files(&repo)?;
@@ -390,8 +348,8 @@ pub fn scan_repo(repo: &Path) -> AppResult<Expected> {
             continue;
         }
         let stem = rest.trim_end_matches(".md");
-        let content = fs::read_to_string(repo.join(file))
-            .map_err(|error| io_error(format!("cannot read spec '{file}': {error}")))?;
+        let content =
+            fs::read_to_string(repo.join(file)).map_err(|error| Reason::Spec.caused_by(error))?;
         let title = content
             .lines()
             .find_map(|line| {
@@ -410,7 +368,7 @@ pub fn scan_repo(repo: &Path) -> AppResult<Expected> {
 
     for (test_key, test_path) in &test_sources {
         let content = fs::read_to_string(repo.join(test_path))
-            .map_err(|error| io_error(format!("cannot read test source '{test_path}': {error}")))?;
+            .map_err(|error| Reason::TestSource.caused_by(error))?;
         for (spec_name, spec_key) in &spec_keys {
             if references_spec(&content, spec_name) {
                 expected.add_relation(VALIDATES, test_key, spec_key, Provenance::Observed)?;
@@ -420,40 +378,31 @@ pub fn scan_repo(repo: &Path) -> AppResult<Expected> {
 
     let registry_rel = "xtask/tasks.toml";
     let registry_path = repo.join(registry_rel);
-    let registry_text = fs::read_to_string(&registry_path).map_err(|error| {
-        io_error(format!(
-            "cannot read task registry '{}': {error}",
-            registry_path.display()
-        ))
-    })?;
-    let registry: toml::Value = toml::from_str(&registry_text)
-        .map_err(|error| io_error(format!("invalid TOML in '{registry_rel}': {error}")))?;
+    let registry_text = fs::read_to_string(&registry_path)
+        .map_err(|error| Reason::TaskRegistry.caused_by(error))?;
+    let registry: toml::Value =
+        toml::from_str(&registry_text).map_err(|error| Reason::TaskRegistry.caused_by(error))?;
     let checks = registry
         .get("tasks")
         .and_then(|value| value.as_table())
-        .ok_or_else(|| io_error(format!("'{registry_rel}' has no [tasks] table")))?;
-    let mut check_names: Vec<&String> = checks.keys().collect();
-    check_names.sort();
-    for name in check_names {
-        let entry = checks
-            .get(name)
-            .ok_or_else(|| io_error("missing check entry"))?;
+        .ok_or(Reason::TaskRegistry)?;
+    let mut checks = checks.iter().collect::<Vec<_>>();
+    checks.sort_by_key(|(name, _)| *name);
+    for (name, entry) in checks {
         let array = entry
             .get("argv")
             .and_then(|value| value.as_array())
-            .ok_or_else(|| io_error(format!("check '{name}' has no argv array")))?;
-        let mut command = Vec::new();
-        for item in array {
-            let arg = item.as_str().ok_or_else(|| {
-                io_error(format!("check '{name}' argv contains a non-string item"))
-            })?;
-            command.push(arg);
-        }
+            .ok_or(Reason::TaskArguments)?;
+        let command: Vec<_> = array
+            .iter()
+            .map(toml::Value::as_str)
+            .collect::<Option<_>>()
+            .ok_or(Reason::TaskArguments)?;
         if command
             .first()
             .is_none_or(|program| program.trim().is_empty())
         {
-            return Err(io_error(format!("check '{name}' argv has no program")));
+            return Err(Reason::TaskArguments.into());
         }
         let check_key = expected.add_entity("check", name, registry_rel)?;
         let selected = Selection::parse(&command);

@@ -19,8 +19,12 @@ fn cargo(args: &[&str]) -> Result<()> {
 }
 
 const HELP: &str = "cargo xtask <task>
+  build          build the locked CLI
+  check          check all locked targets
+  test           run locked workspace tests
   quick          check formatting, Clippy, tests and smoke
-  ci             run quick and package the crate
+  ci             resolve the full locked development graph and run quick
+  package        verify the release package against published dependencies
   release-check  require a clean Git tree, run quick and dry-run publication
   smoke          check the CLI on a disposable pair of sample workspaces
   replay --repo <path> --before <ref> --after <ref> [--bin <file>] [--out <new-dir>]
@@ -41,11 +45,18 @@ fn dispatch() -> Result<()> {
             println!("{HELP}");
             Ok(())
         }
+        ["build"] => cargo(&["build", "--locked", "--package", PRODUCT]),
+        ["check"] => cargo(&["check", "--locked", "--workspace", "--all-targets"]),
+        ["test"] => cargo(&["test", "--locked", "--workspace"]),
         ["quick"] => quick(),
         ["ci"] => {
-            quick()?;
-            cargo(&["package", "--package", PRODUCT, "--locked"])
+            run(Command::new("cargo")
+                .current_dir(workspace_root())
+                .args(["metadata", "--locked", "--format-version", "1"])
+                .stdout(Stdio::null()))?;
+            quick()
         }
+        ["package"] => cargo(&["package", "--package", PRODUCT, "--locked"]),
         ["release-check"] => {
             let status = Command::new("git")
                 .current_dir(workspace_root())
@@ -73,11 +84,9 @@ fn dispatch() -> Result<()> {
 }
 
 fn run(cmd: &mut Command) -> Result<()> {
-    let status = cmd
-        .status()
-        .map_err(|error| Error::other(format!("{cmd:?}: {error}")))?;
+    let status = cmd.status()?;
     if !status.success() {
-        return Err(Error::other(format!("{cmd:?} failed ({status})")));
+        return Err(Error::other(format!("process failed ({status})")));
     }
     Ok(())
 }
@@ -116,7 +125,7 @@ fn parse_options(args: &[&str]) -> Result<Options> {
             "--bin" if options.binary.is_none() => {
                 let file = std::path::absolute(value)?;
                 if !file.is_file() {
-                    return Err(Error::other(format!("--bin is not a file: {value}")));
+                    return Err(Error::other("--bin must be a file"));
                 }
                 options.binary = Some(file);
             }
@@ -139,7 +148,16 @@ fn replay(source: Option<(&str, &str, &str)>, args: &[&str]) -> Result<()> {
         &dir,
         options.binary.as_deref(),
         |path, first| match source {
-            Some((repo, before, after)) => extract(repo, if first { before } else { after }, path),
+            Some((repo, before, after)) => {
+                // Both exported Meros checkouts resolve ../libmeros. Use the
+                // development checkout's committed source without its local files.
+                if first {
+                    let lib = dir.join("libmeros");
+                    fs::create_dir(&lib)?;
+                    extract(&workspace_root().join("../libmeros"), "HEAD", &lib)?;
+                }
+                extract(Path::new(repo), if first { before } else { after }, path)
+            }
             None => sample(path, first),
         },
     )
@@ -147,12 +165,14 @@ fn replay(source: Option<(&str, &str, &str)>, args: &[&str]) -> Result<()> {
         Some(out) => export(&dir, &out),
         None => Ok(()),
     });
-    result.and(fs::remove_dir_all(dir))
+    if fs::remove_dir_all(dir).is_err() {
+        eprintln!("warning: replay temporary files may remain");
+    }
+    result
 }
 
 fn export(dir: &Path, out: &Path) -> Result<()> {
-    fs::create_dir(out)
-        .map_err(|error| Error::new(error.kind(), format!("--out {}: {error}", out.display())))?;
+    fs::create_dir(out)?;
     for name in [
         "before.csr",
         "after.csr",
@@ -185,7 +205,7 @@ fn sample(path: &Path, first: bool) -> Result<()> {
     )
 }
 
-fn extract(repo: &str, revision: &str, path: &Path) -> Result<()> {
+fn extract(repo: &Path, revision: &str, path: &Path) -> Result<()> {
     let output = Command::new("git")
         .current_dir(repo)
         .args([
@@ -214,7 +234,7 @@ fn extract(repo: &str, revision: &str, path: &Path) -> Result<()> {
 fn query_rows<'a>(kind: &str, text: &'a str) -> Result<Vec<&'a str>> {
     text.lines()
         .map(|line| match kind {
-            "entities" if line != "(no entities)" => {
+            "entities" => {
                 let Some((id, row)) = line.split_once('\t') else {
                     return Err(Error::other("missing entity ID"));
                 };
@@ -224,6 +244,26 @@ fn query_rows<'a>(kind: &str, text: &'a str) -> Result<Vec<&'a str>> {
             _ => Ok(line),
         })
         .collect()
+}
+
+fn fact_conflict(status: Option<i32>, stdout: &[u8], stderr: &[u8]) -> bool {
+    if status != Some(1)
+        || !stdout.is_empty()
+        || !stderr.ends_with(b"\n")
+        || stderr[..stderr.len() - 1].contains(&b'\n')
+    {
+        return false;
+    }
+    let Ok(value) = serde_json::from_slice::<serde_json::Value>(stderr) else {
+        return false;
+    };
+    value["code"] == "repo_index.fact_conflict"
+        && value["stage"] == "merge"
+        && value["operation"] == "merge"
+        && value["role"] == "right"
+        && value["outcome"] == "failed"
+        && value["action"] == "compare_inputs"
+        && value.get("warning").is_none()
 }
 
 fn check_pair(
@@ -252,7 +292,10 @@ fn check_pair(
                 cargo
             }
         };
-        command.current_dir(dir).args(args);
+        command
+            .current_dir(dir)
+            .arg("--diagnostic-format=json")
+            .args(args);
         command
     };
     let index = |args: &[&str]| run(&mut cli(args));
@@ -270,12 +313,8 @@ fn check_pair(
     let before = fs::read(dir.join("before.csr"))?;
     let after = fs::read(dir.join("after.csr"))?;
     let conflict = cli(&["merge", "before.csr", "after.csr", "--out", "conflict.csr"]).output()?;
-    let message = String::from_utf8_lossy(&conflict.stderr);
-    if conflict.status.code() != Some(1) || !message.contains("conflicting fact payload for ") {
-        return Err(Error::other(format!(
-            "expected a conflicting fact, got {}. {message}",
-            conflict.status
-        )));
+    if !fact_conflict(conflict.status.code(), &conflict.stdout, &conflict.stderr) {
+        return Err(Error::other("expected a fact conflict with no stdout"));
     }
     if dir.join("conflict.csr").try_exists()?
         || before != fs::read(dir.join("before.csr"))?
@@ -283,7 +322,7 @@ fn check_pair(
     {
         return Err(Error::other("failed merge wrote output or modified input"));
     }
-    println!("expected conflict: {}", message.trim());
+    println!("verified repo_index.fact_conflict and unchanged inputs");
 
     fs::write(dir.join("updated.csr"), &before)?;
     update("after", "updated.csr")?;
@@ -315,11 +354,13 @@ fn check_pair(
     index(&["check", "--repo", "after", "--state", "merged.csr"])?;
     for kind in ["coverage", "checks", "entities"] {
         let query = |state: &str| -> Result<String> {
-            let output = cli(&["query", "--state", state, kind]).output()?;
+            let output = cli(&["query", "--state", state, kind])
+                .stderr(Stdio::inherit())
+                .output()?;
             if !output.status.success() {
                 return Err(Error::other(format!(
-                    "query {kind} on {state} failed: {}",
-                    String::from_utf8_lossy(&output.stderr)
+                    "query process exited with {}",
+                    output.status
                 )));
             }
             String::from_utf8(output.stdout).map_err(Error::other)
@@ -352,6 +393,41 @@ mod tests {
     use super::*;
 
     #[test]
+    fn replay_recognizes_the_reason_independently_of_display() {
+        let mut report = serde_json::json!({
+            "code":"repo_index.fact_conflict", "operation":"merge", "role":"right",
+            "stage":"merge", "action":"compare_inputs", "outcome":"failed",
+            "message":"核对版本 \"x\"\nnext",
+        });
+        let text = format!("{report}\n");
+        assert!(fact_conflict(Some(1), b"", text.as_bytes()));
+        for code in [Some(0), Some(2), None] {
+            assert!(!fact_conflict(code, b"", text.as_bytes()));
+        }
+        assert!(!fact_conflict(Some(1), b"partial", text.as_bytes()));
+        assert!(!fact_conflict(Some(1), b"", format!("{text}\n").as_bytes()));
+        assert!(!fact_conflict(Some(1), b"", b"repo_index.fact_conflict\n"));
+        for field in [
+            "code",
+            "stage",
+            "role",
+            "operation",
+            "outcome",
+            "action",
+            "warning",
+        ] {
+            let old = report[field].take();
+            report[field] = serde_json::json!("different");
+            assert!(!fact_conflict(
+                Some(1),
+                b"",
+                format!("{report}\n").as_bytes()
+            ));
+            report[field] = old;
+        }
+    }
+
+    #[test]
     fn accepts_independent_options_and_resolves_binary_before_switching_directory() -> Result<()> {
         let options = parse_options(&[])?;
         assert!(options.binary.is_none() && options.out.is_none());
@@ -382,10 +458,7 @@ mod tests {
         assert_eq!(fresh, query_rows("entities", "20\tspec\tx\tspecs/x.md\n")?);
         assert_ne!(fresh, query_rows("entities", "20\tspec\tx\tspecs/y.md\n")?);
         assert!(query_rows("entities", "bad\tspec\tx").is_err());
-        assert_eq!(
-            query_rows("entities", "(no entities)\n")?,
-            ["(no entities)"]
-        );
+        assert!(query_rows("entities", "invalid row\n").is_err());
         assert_eq!(query_rows("checks", "1\tcheck")?, ["1\tcheck"]);
         Ok(())
     }

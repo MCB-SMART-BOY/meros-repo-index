@@ -2,16 +2,20 @@
 //! Cargo metadata, engineering task registry, specs and test sources into a Core store
 //! persisted as CSR and queried through Core's relation primitives.
 
+mod diagnostic;
+mod error;
 mod model;
 mod query;
 mod scan;
 
-use std::env;
 use std::path::{Path, PathBuf};
+use std::{env, io, process::ExitCode};
 
+use crate::diagnostic::{Cli, Report};
+use crate::error::{AppResult, Failure, Reason, Role};
 use crate::model::{
-    AppResult, STORE_ID, apply_expected, io_error, load_state, merge_states, new_state,
-    prepare_output, save_state, write_json,
+    Published, STORE_ID, apply_expected, load_state, merge_states, new_state, prepare_output,
+    save_state, write_json,
 };
 use crate::query::{
     check_drift, export_json, query_checks, query_coverage, query_entities, query_relations,
@@ -37,7 +41,7 @@ fn parse_flags(args: &[String]) -> AppResult<Flags> {
             "--repo" => &mut flags.repo,
             "--out" => &mut flags.out,
             _ if arg.starts_with('-') => {
-                return Err(io_error(format!("unknown option '{arg}'")));
+                return Err(Reason::Usage("unknown option").into());
             }
             _ => {
                 flags.positional.push(arg.to_owned());
@@ -45,9 +49,13 @@ fn parse_flags(args: &[String]) -> AppResult<Flags> {
                 continue;
             }
         };
-        let Some(value) = args.get(index + 1) else {
-            return Err(io_error(format!("option '{arg}' requires a value")));
-        };
+        if slot.is_some() {
+            return Err(Reason::Usage("duplicate option").into());
+        }
+        let value = args
+            .get(index + 1)
+            .filter(|v| !v.starts_with("--") && !v.is_empty())
+            .ok_or(Reason::Usage("expected an option value"))?;
         *slot = Some(PathBuf::from(value));
         index += 2;
     }
@@ -58,32 +66,33 @@ fn required_state(flags: &Flags) -> AppResult<&PathBuf> {
     flags
         .state
         .as_ref()
-        .ok_or_else(|| io_error("missing required --state <path>"))
+        .ok_or_else(|| Reason::Usage("missing required --state <path>").into())
 }
 
 fn repo_path(flags: &Flags) -> AppResult<PathBuf> {
     match &flags.repo {
         Some(path) => Ok(path.clone()),
-        None => Ok(env::current_dir()?),
+        None => env::current_dir().map_err(|e| Failure::from(e).at(Role::Repo)),
     }
 }
 
-fn update_index(repo: &Path, state: &Path) -> AppResult<()> {
-    let expected = scan_repo(repo)?;
-    let exists = prepare_output(state)?;
+fn update_index(repo: &Path, state: &Path) -> AppResult<String> {
+    let expected = scan_repo(repo).map_err(|e| e.at(Role::Repo))?;
+    let exists =
+        prepare_output(state).map_err(|e| Reason::StageOutput.caused_by(e).at(Role::State))?;
     let mut store = if exists {
         load_state(state)?
     } else {
         new_state()?
     };
-    let stats = apply_expected(&mut store, &expected)?;
+    let stats = apply_expected(&mut store, &expected).map_err(|e| e.at(Role::State))?;
     let counts = state_counts(&store)?;
     if !exists || stats.changed() {
-        save_state(state, &store)?;
+        save_state(state, &store).map_err(|e| e.at(Role::State))?;
     }
-    println!(
+    Ok(format!(
         "updated state={} store={} revision={} changed={} entities={} facts={} relations={} \
-         [+{} ~{} -{} entities; +{} ~{} -{} facts; +{} -{} relations; derived={}]",
+         [+{} ~{} -{} entities; +{} ~{} -{} facts; +{} -{} relations; derived={}]\n",
         state.display(),
         STORE_ID,
         store.revision().as_u64(),
@@ -100,128 +109,137 @@ fn update_index(repo: &Path, state: &Path) -> AppResult<()> {
         stats.inserted_relations,
         stats.removed_relations,
         stats.derived_relations,
-    );
-    Ok(())
+    ))
 }
 
-fn run() -> AppResult<()> {
-    let args: Vec<String> = env::args().skip(1).collect();
-    let Some(command) = args.first() else {
-        return Err(io_error(
-            "usage: meros-repo-index <update|check|query|export-json|merge> ...",
-        ));
-    };
-    let flags = parse_flags(&args[1..])?;
-    match command.as_str() {
-        "update" => {
-            if !flags.positional.is_empty() {
-                return Err(io_error("update accepts no positional arguments"));
+const USAGE: &str =
+    "usage: meros-repo-index [--diagnostic-format=json] <update|check|query|export-json|merge> ...";
+
+fn run(cli: &mut Cli, args: &[String]) -> AppResult<Report> {
+    let operation = cli.operation;
+    let flags = parse_flags(args)?;
+    match operation {
+        "update" | "check" => {
+            if !flags.positional.is_empty() || flags.out.is_some() {
+                return Err(Reason::Usage("expected --state and optional --repo").into());
             }
             let state = required_state(&flags)?;
             let repo = repo_path(&flags)?;
-            update_index(&repo, state)
+            if operation == "update" {
+                return Ok(Report::Saved(
+                    update_index(&repo, state)?,
+                    Published::default(),
+                ));
+            }
+            let store = load_state(state)?;
+            let expected = scan_repo(&repo).map_err(|e| e.at(Role::Repo))?;
+            let drift = check_drift(&store, &expected).map_err(|e| e.at(Role::State))?;
+            if !drift.is_empty() {
+                return Ok(Report::Different(drift));
+            }
+            let counts = state_counts(&store)?;
+            Ok(Report::Data(format!(
+                "ok store={} revision={} entities={} facts={} relations={}\n",
+                STORE_ID,
+                store.revision().as_u64(),
+                counts.entities,
+                counts.facts,
+                counts.relations,
+            )))
         }
         "merge" => {
             let ([left, right], Some(out), None, None) =
                 (&flags.positional[..], flags.out, flags.repo, flags.state)
             else {
-                return Err(io_error(
-                    "usage: merge <left.csr> <right.csr> --out <new.csr>",
-                ));
-            };
-            merge_states(left.as_ref(), right.as_ref(), &out)?;
-            println!("merged out={}", out.display());
-            Ok(())
-        }
-        "check" => {
-            if !flags.positional.is_empty() {
-                return Err(io_error("check accepts no positional arguments"));
-            }
-            let state = required_state(&flags)?;
-            let repo = repo_path(&flags)?;
-            let store = load_state(state)?;
-            let expected = scan_repo(&repo)?;
-            let drift = check_drift(&store, &expected)?;
-            if drift.is_empty() {
-                let counts = state_counts(&store)?;
-                println!(
-                    "ok store={} revision={} entities={} facts={} relations={}",
-                    STORE_ID,
-                    store.revision().as_u64(),
-                    counts.entities,
-                    counts.facts,
-                    counts.relations
+                return Err(
+                    Reason::Usage("usage: merge <left.csr> <right.csr> --out <new.csr>").into(),
                 );
-                Ok(())
-            } else {
-                for line in drift {
-                    println!("drift: {line}");
-                }
-                std::process::exit(1);
-            }
+            };
+            let published = merge_states(left.as_ref(), right.as_ref(), &out)?;
+            Ok(Report::Saved(
+                format!("merged out={}\n", out.display()),
+                published,
+            ))
         }
         "query" => {
-            let state = required_state(&flags)?;
-            let store = load_state(state)?;
-            let Some(kind) = flags.positional.first().map(String::as_str) else {
-                return Err(io_error(
-                    "usage: query --state <path> summary|coverage|checks|entities [kind]|relations <schema>",
-                ));
-            };
-            let output = match kind {
-                "summary" if flags.positional.len() == 1 => query_summary(&store)?,
-                "coverage" if flags.positional.len() == 1 => query_coverage(&store)?,
-                "checks" if flags.positional.len() == 1 => query_checks(&store)?,
-                "entities" if flags.positional.len() <= 2 => {
-                    query_entities(&store, flags.positional.get(1).map(String::as_str))?
-                }
-                "relations" if flags.positional.len() == 2 => {
-                    query_relations(&store, &flags.positional[1])?
-                }
-                _ => {
-                    return Err(io_error(
-                        "usage: query --state <path> summary|coverage|checks|entities [kind]|relations <schema>",
-                    ));
-                }
-            };
-            print!("{output}");
-            Ok(())
+            if flags.out.is_some() || flags.repo.is_some() {
+                return Err(Reason::Usage("query accepts only --state and a query").into());
+            }
+            cli.query = ["summary", "coverage", "checks", "entities", "relations"]
+                .into_iter()
+                .find(|&kind| flags.positional.first().is_some_and(|s| s == kind));
+            let store = load_state(required_state(&flags)?)?;
+            let args = flags
+                .positional
+                .iter()
+                .map(String::as_str)
+                .collect::<Vec<_>>();
+            let output = match args.as_slice() {
+                ["summary"] => query_summary(&store),
+                ["coverage"] => query_coverage(&store),
+                ["checks"] => query_checks(&store),
+                ["entities", kind @ ..] if kind.len() <= 1 => query_entities(&store, kind.first().copied()),
+                ["relations", schema] => query_relations(&store, schema),
+                _ => return Err(Reason::Usage("usage: query --state <path> summary|coverage|checks|entities [kind]|relations <schema>").into()),
+            }.map_err(|e| e.at(Role::State))?;
+            Ok(Report::Data(output))
         }
         "export-json" => {
-            if !flags.positional.is_empty() {
-                return Err(io_error("export-json accepts no positional arguments"));
+            if !flags.positional.is_empty() || flags.repo.is_some() {
+                return Err(Reason::Usage("export-json requires --state and --out").into());
             }
             let state = required_state(&flags)?;
             let out = flags
                 .out
                 .as_ref()
-                .ok_or_else(|| io_error("missing required --out <path>"))?;
+                .ok_or(Reason::Usage("missing required --out <path>"))?;
             let store = load_state(state)?;
-            let value = export_json(&store)?;
-            let mut bytes = serde_json::to_string_pretty(&value)?.into_bytes();
+            let value = export_json(&store).map_err(|e| e.at(Role::State))?;
+            let mut bytes =
+                serde_json::to_vec_pretty(&value).map_err(|e| Reason::Encode.caused_by(e))?;
             bytes.push(b'\n');
             let counts = state_counts(&store)?;
-            write_json(state, out, &bytes)?;
-            println!(
-                "exported state={} out={} revision={} entities={} facts={} relations={}",
-                state.display(),
-                out.display(),
-                store.revision().as_u64(),
-                counts.entities,
-                counts.facts,
-                counts.relations
-            );
-            Ok(())
+            write_json(state, out, &bytes).map_err(|e| e.at(Role::Out))?;
+            Ok(Report::Saved(
+                format!(
+                    "exported state={} out={} revision={} entities={} facts={} relations={}\n",
+                    state.display(),
+                    out.display(),
+                    store.revision().as_u64(),
+                    counts.entities,
+                    counts.facts,
+                    counts.relations,
+                ),
+                Published::default(),
+            ))
         }
-        other => Err(io_error(format!("unknown command '{other}'"))),
+        _ => Err(Reason::Usage(USAGE).into()),
     }
 }
 
-fn main() {
-    if let Err(error) = run() {
-        eprintln!("error: {error}");
-        std::process::exit(1);
-    }
+fn main() -> ExitCode {
+    let mut args = env::args_os().skip(1).peekable();
+    let json = args
+        .next_if(|arg| arg == "--diagnostic-format=json")
+        .is_some();
+    let command = args.next();
+    let operation = ["update", "check", "query", "merge", "export-json"]
+        .into_iter()
+        .find(|&name| command.as_deref().is_some_and(|arg| arg == name))
+        .unwrap_or("cli");
+    let mut cli = Cli {
+        json,
+        operation,
+        query: None,
+    };
+    let result = args
+        .map(|arg| {
+            arg.into_string()
+                .map_err(|_| Reason::Usage("expected UTF-8 arguments").into())
+        })
+        .collect::<AppResult<Vec<_>>>()
+        .and_then(|args| run(&mut cli, &args));
+    cli.finish(result, io::stdout().lock(), io::stderr().lock())
 }
 
 #[cfg(test)]

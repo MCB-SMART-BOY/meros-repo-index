@@ -106,8 +106,9 @@ fn unstaged_changes_converge_with_a_fresh_scan() {
     let fixture = Fixture::tracked("unstaged");
     let repo = fixture.0.join("repo");
     fs::remove_file(repo.join("src/obsolete.rs")).unwrap();
-    let drift = fixture.cli(&["check", "--repo", "repo", "--state", "index.csr"], 1);
-    assert!(drift.contains("unexpected entity module:src/obsolete.rs"));
+    let drift = fixture.diagnostic(&["check", "--repo", "repo", "--state", "index.csr"]);
+    assert_eq!(drift["outcome"], "different");
+    assert_eq!(drift["count"], 2);
     // A cached file can now be a directory, or its parent can be a file.
     fs::create_dir(repo.join("src/obsolete.rs")).unwrap();
     fs::remove_dir_all(repo.join("src/retired")).unwrap();
@@ -204,7 +205,9 @@ fn json_export_never_replaces_the_input_snapshot() {
         #[cfg(unix)]
         "alias/index.csr",
     ] {
-        fixture.cli(&["export-json", "--state", "index.csr", "--out", path], 1);
+        let report = fixture.diagnostic(&["export-json", "--state", "index.csr", "--out", path]);
+        assert_eq!(report["code"], "repo_index.output_alias");
+        assert_eq!(report["role"], "out");
         assert_eq!(fixture.read("index.csr"), before, "{path}");
     }
 }
@@ -219,4 +222,219 @@ fn unchanged_update_preserves_the_file() {
     let before = inode();
     assert!(fixture.update("index.csr").contains("changed=false"));
     assert_eq!(inode(), before);
+}
+
+impl Fixture {
+    fn diagnostic(&self, args: &[&str]) -> serde_json::Value {
+        let output = self
+            .command(env!("CARGO_BIN_EXE_meros-repo-index"))
+            .current_dir(&self.0)
+            .arg("--diagnostic-format=json")
+            .args(args)
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(1), "{args:?}");
+        assert!(output.stdout.is_empty(), "{args:?}");
+        let text = std::str::from_utf8(&output.stderr).unwrap();
+        assert_eq!(text.lines().count(), 1);
+        assert!(text.ends_with('\n'));
+        assert!(!text.contains("PRIVATE"), "{text:?}");
+        serde_json::from_str(text).expect("expected one JSON diagnostic")
+    }
+}
+
+#[test]
+fn truncated_inputs_retain_the_operation_and_role() {
+    let fixture = Fixture::tracked("roles");
+    let original = fixture.read("index.csr");
+    let cut = "PRIVATE-cut.csr";
+    fs::write(fixture.0.join(cut), b"x").unwrap();
+    for (args, role) in [
+        (&["query", "--state", cut, "summary"][..], "state"),
+        (&["check", "--state", cut, "--repo", "repo"], "state"),
+        (&["merge", cut, "index.csr", "--out", "out"], "left"),
+        (&["merge", "index.csr", cut, "--out", "out"], "right"),
+        (&["export-json", "--state", cut, "--out", "out"], "state"),
+    ] {
+        let mut expected = serde_json::json!({
+            "operation": args[0], "role": role, "outcome": "failed",
+            "code":"repo_index.state_truncated", "stage":"recover", "action":"restore_or_rebuild"
+        });
+        if args[0] == "query" {
+            expected["query"] = serde_json::json!("summary");
+        }
+        assert_eq!(fixture.diagnostic(args), expected);
+        assert!(!fixture.0.join("out").exists());
+        assert_eq!(fixture.read(cut), b"x");
+        assert_eq!(fixture.read("index.csr"), original);
+    }
+    let missing = fixture.diagnostic(&["merge", "index.csr", "PRIVATE", "--out", "out"]);
+    assert_eq!(missing["code"], "repo_index.state_missing");
+    assert_eq!(missing["role"], "right");
+    assert_eq!(missing["stage"], "read");
+}
+
+#[test]
+fn a_title_change_is_drift_for_check_and_a_fact_conflict_for_merge() {
+    let fixture = Fixture::tracked("conflict");
+    let old = fixture.read("index.csr");
+    fs::write(
+        fixture.0.join("repo/specs/obsolete.md"),
+        "# PRIVATE \"new\" title\n",
+    )
+    .unwrap();
+    let args = ["check", "--repo", "repo", "--state", "index.csr"];
+    assert_eq!(
+        fixture.diagnostic(&args),
+        serde_json::json!({
+            "operation":"check", "role":"state", "outcome":"different", "count":1,
+            "code":"repo_index.drift", "stage":"compare", "action":"review_changes"
+        })
+    );
+    let drift = fixture.cli(&args, 1);
+    assert!(!drift.contains("PRIVATE"));
+    assert!(!drift.contains("obsolete"));
+    fixture.update("other.csr");
+    let new = fixture.read("other.csr");
+    for (left, right) in [("index.csr", "other.csr"), ("other.csr", "index.csr")] {
+        assert_eq!(
+            fixture.diagnostic(&["merge", left, right, "--out", "out"]),
+            serde_json::json!({
+                "operation":"merge", "role":"right", "outcome":"failed",
+                "code":"repo_index.fact_conflict", "stage":"merge", "action":"compare_inputs"
+            })
+        );
+        assert!(!fixture.0.join("out").exists());
+        assert_eq!(fixture.read("index.csr"), old);
+        assert_eq!(fixture.read("other.csr"), new);
+    }
+}
+
+#[test]
+fn invalid_or_private_arguments_do_not_leak_into_diagnostics() {
+    let fixture = Fixture::new("args");
+    for args in [
+        &["PRIVATE\"\ncmd"][..],
+        &["query", "--PRIVATE\n"],
+        &["merge", "--out"],
+    ] {
+        let failure = fixture.diagnostic(args);
+        assert_eq!(failure["code"], "repo_index.usage");
+        assert_eq!(failure["stage"], "arguments");
+        assert_eq!(failure["action"], "check_arguments");
+    }
+}
+
+#[test]
+fn diagnostics_do_not_mix_with_successful_queries() {
+    let fixture = Fixture::tracked("stdout");
+    let args = ["query", "--state", "index.csr", "summary"];
+    let expected = fixture.cli(&args, 0);
+    let output = fixture
+        .command(env!("CARGO_BIN_EXE_meros-repo-index"))
+        .current_dir(&fixture.0)
+        .arg("--diagnostic-format=json")
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    assert!(output.stderr.is_empty());
+    assert_eq!(output.stdout, expected.as_bytes());
+}
+
+#[test]
+fn recovery_differentiates_versions_identity_and_damage_from_read_failures() {
+    let fixture = Fixture::tracked("codes");
+    let original = fixture.read("index.csr");
+    assert_eq!(&original[..8], b"MEROSCSR");
+    let mut version = original.clone();
+    version[8..12].copy_from_slice(&u32::MAX.to_le_bytes());
+    let mut identity = original.clone();
+    let id = b"meros-repo-index-v1";
+    let offset = identity.windows(id.len()).position(|v| v == id).unwrap();
+    identity[offset..offset + 7].copy_from_slice(b"PRIVATE");
+    for (bytes, code, action) in [
+        (version, "repo_index.state_version", "check_version"),
+        (identity, "repo_index.state_identity", "check_input"),
+        (
+            b"PRIVATE-data".to_vec(),
+            "repo_index.state_invalid",
+            "restore_or_rebuild",
+        ),
+    ] {
+        fs::write(fixture.0.join("bad"), &bytes).unwrap();
+        let report = fixture.diagnostic(&["query", "--state", "bad", "summary"]);
+        assert_eq!(report["code"], code);
+        assert_eq!(report["stage"], "recover");
+        assert_eq!(report["action"], action);
+        assert_eq!(fixture.read("bad"), bytes);
+    }
+    let failure = fixture.diagnostic(&["query", "--state", "repo", "summary"]);
+    assert_eq!(failure["code"], "repo_index.state_read");
+    assert_eq!(failure["stage"], "read");
+}
+
+#[test]
+fn private_inputs_are_absent_from_human_and_machine_errors() {
+    let fixture = Fixture::tracked("private");
+    let before = fixture.read("index.csr");
+    fs::write(fixture.0.join("repo/xtask/tasks.toml"), "[tasks.PRIVATE\n").unwrap();
+    for (args, code) in [
+        (
+            &["update", "--state", "index.csr", "--repo", "repo"][..],
+            "repo_index.task_registry",
+        ),
+        (
+            &[
+                "query",
+                "--state",
+                "index.csr",
+                "relations",
+                "PRIVATE\"\nvalue",
+            ],
+            "repo_index.unknown_schema",
+        ),
+        (
+            &["query", "--state", "PRIVATE", "coverage"],
+            "repo_index.state_missing",
+        ),
+        (&["PRIVATE\ncommand"], "repo_index.usage"),
+        (
+            &["merge", "index.csr", "index.csr", "--out", "index.csr"],
+            "repo_index.output_exists",
+        ),
+    ] {
+        let report = fixture.diagnostic(args);
+        assert_eq!(report["code"], code);
+        let output = fixture
+            .command(env!("CARGO_BIN_EXE_meros-repo-index"))
+            .current_dir(&fixture.0)
+            .args(args)
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(1));
+        assert!(output.stdout.is_empty());
+        let message = std::str::from_utf8(&output.stderr).unwrap();
+        assert_eq!(message.lines().count(), 1);
+        assert!(!message.contains("PRIVATE"));
+        assert_eq!(fixture.read("index.csr"), before);
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn non_utf8_arguments_report_usage_without_panicking() {
+    use std::os::unix::ffi::OsStrExt;
+    let fixture = Fixture::new("utf8");
+    let output = fixture
+        .command(env!("CARGO_BIN_EXE_meros-repo-index"))
+        .current_dir(&fixture.0)
+        .args(["--diagnostic-format=json", "query", "--state"])
+        .arg(std::ffi::OsStr::from_bytes(b"PRIVATE\xff"))
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    assert!(output.stdout.is_empty());
+    let report: serde_json::Value = serde_json::from_slice(&output.stderr).unwrap();
+    assert_eq!(report["code"], "repo_index.usage");
 }

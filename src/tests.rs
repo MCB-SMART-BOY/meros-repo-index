@@ -1,16 +1,18 @@
+use std::error::Error;
 use std::fs;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use meros::{BoundStore, DeriveExt, Links, ObjectId, Objects, Provenance, Store};
 
+use crate::error::{Reason, Role};
 use crate::model::{
     ENTITY, FACT, IndexEntity, IndexFact, RelKey, STORE_ID, apply_expected, expected_derived_keys,
     index_model, load_state, merge_states, new_state, save_state, store_id,
 };
 use crate::query::{
-    check_drift, derived_count, export_json, query_checks, query_coverage, query_entities,
-    query_relations, query_summary, state_counts,
+    Drift, Record, check_drift, derived_count, export_json, query_checks, query_coverage,
+    query_entities, query_relations, query_summary, state_counts,
 };
 use crate::scan::scan_repo;
 
@@ -38,8 +40,7 @@ fn temp_dir(name: &str) -> TempDir {
         "meros-repo-index-test-{}-{serial}-{name}",
         std::process::id()
     ));
-    let _ = fs::remove_dir_all(&path);
-    fs::create_dir_all(&path).unwrap();
+    fs::create_dir(&path).unwrap();
     TempDir { path }
 }
 
@@ -288,8 +289,12 @@ fn check_detects_drift_after_real_fixture_changes() {
     let changed = scan_repo(&dir.path).unwrap();
     let drift = check_drift(&store, &changed).unwrap();
     assert!(!drift.is_empty());
-    assert!(drift.iter().any(|line| line.contains("spec:gamma")));
-    assert!(drift.iter().any(|line| line.contains("relation")));
+    assert!(drift.contains(&Drift::Missing(Record::Entity(key("spec", "gamma")))));
+    assert!(
+        drift
+            .iter()
+            .any(|d| matches!(d, Drift::Unexpected(Record::Relation(r)) if r.schema == VALIDATES))
+    );
 }
 
 #[test]
@@ -314,8 +319,8 @@ fn failed_update_transaction_rolls_back_state() {
     .unwrap();
     let error = apply_expected(&mut store, &bad).unwrap_err();
     assert!(
-        error.to_string().contains("does not declare role"),
-        "{error}"
+        matches!(error.source().unwrap().downcast_ref::<meros::MerosError>(),
+        Some(meros::MerosError::UnknownRole {schema, role}) if schema == VALIDATES && role == "bogus")
     );
     assert_eq!(store.revision().as_u64(), before_revision);
     assert_eq!(store.objects_of_type(ENTITY.key()).count(), before_entities);
@@ -464,8 +469,8 @@ fn repairing_duplicate_keys_keeps_the_first_ids_and_retargets_links() {
     assert_eq!(
         drift,
         [
-            "duplicate entity spec:alpha count=2",
-            "duplicate fact spec:alpha:title count=2"
+            Drift::Duplicate(Record::Entity(key("spec", "alpha")), 2),
+            Drift::Duplicate(Record::Fact(key("spec:alpha", "title")), 2)
         ]
     );
     let stats = apply_expected(&mut recovered, &expected).unwrap();
@@ -531,8 +536,8 @@ fn incompatible_role_names_in_recovered_links_are_errors() {
     let mut recovered = BoundStore::recover(&bytes, &store_id().unwrap(), registry).unwrap();
     let error = query_relations(&recovered, VALIDATES).unwrap_err();
     assert!(
-        error.to_string().contains("does not declare role 'spec'"),
-        "{error}"
+        matches!(error.source().unwrap().downcast_ref::<meros::ModelError>(),
+        Some(meros::ModelError::Store(meros::MerosError::UnknownRole {schema, role})) if schema == VALIDATES && role == "spec")
     );
     assert!(query_summary(&recovered).is_err());
     assert!(query_coverage(&recovered).is_err());
@@ -583,7 +588,7 @@ fn recovered_parallel_links_preserve_order_until_update_keeps_the_first() {
     );
     let drift = check_drift(&recovered, &expected).unwrap();
     assert_eq!(drift.len(), 1);
-    assert!(drift[0].starts_with("duplicate relation 'index.validates'"));
+    assert!(matches!(&drift[0], Drift::Duplicate(Record::Relation(r),2) if r.schema == VALIDATES));
     let stats = apply_expected(&mut recovered, &expected).unwrap();
     assert_eq!((stats.removed_relations, stats.inserted_relations), (1, 0));
     assert!(recovered.exists(first.object_id()));
@@ -604,8 +609,11 @@ fn missing_endpoint_reports_the_business_key_and_rolls_back_writes() {
         .value = "changed".into();
     let error = apply_expected(&mut store, &expected).unwrap_err();
     assert_eq!(
-        error.to_string(),
-        "relation 'index.validates' references missing entity spec:alpha"
+        error.reason,
+        Reason::MissingEntity {
+            schema: VALIDATES,
+            key: key("spec", "alpha")
+        }
     );
     assert_eq!(index_model().export(&store).unwrap(), before);
 }
@@ -667,7 +675,17 @@ fn extra_schemas_keep_their_original_role_names_and_fallback_labels() {
             fact.as_raw()
         )
     );
-    assert!(query_relations(&recovered, "custom.missing").is_err());
+    assert_eq!(
+        query_relations(&recovered, "custom.missing")
+            .unwrap_err()
+            .reason,
+        Reason::UnknownSchema
+    );
+    // Extra schemas are queryable, but cannot be synchronized by update.
+    assert_eq!(
+        check_drift(&recovered, &expected).unwrap_err().reason,
+        Reason::Schema
+    );
 }
 
 #[test]
@@ -688,14 +706,19 @@ fn index_rejects_incompatible_declarations_even_without_matching_rows() {
 
     let dir = temp_dir("incompatible-declarations");
     let registry = index_model().registry();
-    for (case, affected) in [
-        ("wrong-target", VALIDATES),
-        ("wrong-source", VALIDATES),
-        ("optional", VALIDATES),
-        ("extra-role", VALIDATES),
-        ("no-rule", DEPENDS_ON),
-        ("reversed-rule", DEPENDS_ON),
-        ("extra-rule", VALIDATES),
+    use meros::SchemaMismatch::*;
+    for (case, affected, mismatch) in [
+        ("wrong-target", VALIDATES, Target { role: "spec" }),
+        ("wrong-source", VALIDATES, Target { role: "test" }),
+        (
+            "optional",
+            VALIDATES,
+            meros::SchemaMismatch::Multiplicity { role: "spec" },
+        ),
+        ("extra-role", VALIDATES, Roles),
+        ("no-rule", DEPENDS_ON, Algebra),
+        ("reversed-rule", DEPENDS_ON, Algebra),
+        ("extra-rule", VALIDATES, Algebra),
     ] {
         let mut store = BoundStore::new(store_id().unwrap());
         ENTITY.register(&mut store).unwrap();
@@ -752,7 +775,12 @@ fn index_rejects_incompatible_declarations_even_without_matching_rows() {
         let err = load_state(&path)
             .err()
             .unwrap_or_else(|| panic!("accepted {case}"));
-        assert!(err.to_string().contains(affected), "{case}: {err}");
+        assert_eq!(err.reason, Reason::Declaration(mismatch));
+        assert!(
+            matches!(err.source().unwrap().downcast_ref::<meros::ModelError>(),
+            Some(meros::ModelError::Schema {schema, reason}) if schema == affected && *reason == mismatch),
+            "{case}"
+        );
         assert_eq!(fs::read(&path).unwrap(), bytes);
         assert!(index_model().validate(&store).is_err(), "{case}");
         assert!(query_summary(&store).is_err(), "{case}");
@@ -882,11 +910,7 @@ fn merge_refuses_conflicting_observations_without_creating_output() {
     let (base, _) = fresh_store_with_state(&repo.path);
     save_state(&left, &base).unwrap();
 
-    for (case, message) in [
-        ("entity", "conflicting entity payload for spec:alpha"),
-        ("fact", "conflicting fact payload for spec:alpha:title"),
-        ("provenance", "conflicting provenance"),
-    ] {
+    for case in ["entity", "fact", "provenance"] {
         let mut expected = scan_repo(&repo.path).unwrap();
         match case {
             "entity" => {
@@ -911,7 +935,15 @@ fn merge_refuses_conflicting_observations_without_creating_output() {
         let before = [fs::read(&left).unwrap(), fs::read(&right).unwrap()];
         for (a, b) in [(&left, &right), (&right, &left)] {
             let error = merge_states(a, b, &out).unwrap_err();
-            assert!(error.to_string().contains(message), "{case}: {error}");
+            assert_eq!(error.role, Some(Role::Right));
+            let reason = match case {
+                "entity" => Reason::EntityConflict(key("spec", "alpha")),
+                "fact" => Reason::FactConflict(key("spec:alpha", "title")),
+                _ => Reason::ProvenanceConflict(Box::new(
+                    expected.direct.keys().next().unwrap().clone(),
+                )),
+            };
+            assert_eq!(error.reason, reason);
             assert!(!out.exists());
         }
         assert_eq!(
@@ -931,12 +963,22 @@ fn merge_rejects_ambiguous_keys_and_objects_it_cannot_preserve() {
     let (base, expected) = fresh_store_with_state(&repo.path);
     save_state(&left, &base).unwrap();
 
-    for (case, message) in [
-        ("entity", "share a business key"),
-        ("fact", "share a business key"),
-        ("parallel", "conflicting provenance"),
-        ("scope", "containing scopes"),
-        ("extension", "unexpected schema set"),
+    for (case, reason) in [
+        ("entity", Reason::DuplicateEntity),
+        ("fact", Reason::DuplicateFact),
+        (
+            "parallel",
+            Reason::ProvenanceConflict(Box::new(
+                expected
+                    .direct
+                    .keys()
+                    .find(|r| r.schema == VALIDATES)
+                    .unwrap()
+                    .clone(),
+            )),
+        ),
+        ("scope", Reason::Scope),
+        ("extension", Reason::Schema),
     ] {
         let mut other = load_state(&left).unwrap();
         match case {
@@ -970,7 +1012,8 @@ fn merge_rejects_ambiguous_keys_and_objects_it_cannot_preserve() {
         }
         save_state(&right, &other).unwrap();
         let error = merge_states(&left, &right, &out).unwrap_err();
-        assert!(error.to_string().contains(message), "{case}: {error}");
+        assert_eq!(error.role, Some(Role::Right));
+        assert_eq!(error.reason, reason);
         assert!(!out.exists());
     }
 }
@@ -1061,7 +1104,7 @@ fn stale_lineage_is_rebuilt_even_when_dependency_keys_are_unchanged() {
         check_drift(&recovered, &expected)
             .unwrap()
             .iter()
-            .any(|line| line.contains("lineage"))
+            .any(|d| matches!(d, Drift::Lineage(r) if r.schema == DEPENDS_ON))
     );
     let stats = apply_expected(&mut recovered, &expected).unwrap();
     assert_eq!((stats.removed_relations, stats.derived_relations), (1, 1));
@@ -1092,17 +1135,21 @@ fn unsupported_observations_remain_queryable_and_untouched() {
     let out = dir.path.join("merged.csr");
     save_state(&original, &store).unwrap();
 
-    for case in ["unobserved entity", "unobserved fact", "containing scopes"] {
+    for case in [
+        Reason::UnobservedEntity,
+        Reason::UnobservedFact,
+        Reason::Scope,
+    ] {
         let mut other = load_state(&original).unwrap();
         match case {
-            "unobserved entity" => {
+            Reason::UnobservedEntity => {
                 let alpha = &expected.entities[&key("spec", "alpha")];
                 let id = id_of(&other, ENTITY, alpha);
                 other
                     .update_payload(id, alpha.clone(), Provenance::Declared)
                     .unwrap();
             }
-            "unobserved fact" => {
+            Reason::UnobservedFact => {
                 let title = &expected.facts[&key("spec:alpha", "title")];
                 let id = id_of(&other, FACT, title);
                 other
@@ -1120,24 +1167,14 @@ fn unsupported_observations_remain_queryable_and_untouched() {
             query_coverage(&loaded).unwrap(),
             query_coverage(&store).unwrap()
         );
-        assert!(
-            check_drift(&loaded, &expected)
-                .unwrap_err()
-                .to_string()
-                .contains(case)
+        assert_eq!(check_drift(&loaded, &expected).unwrap_err().reason, case);
+        assert_eq!(
+            crate::update_index(&dir.path, &path).unwrap_err().reason,
+            case
         );
-        assert!(
-            crate::update_index(&dir.path, &path)
-                .unwrap_err()
-                .to_string()
-                .contains(case)
-        );
-        assert!(
-            merge_states(&original, &path, &out)
-                .unwrap_err()
-                .to_string()
-                .contains(case)
-        );
+        let failure = merge_states(&original, &path, &out).unwrap_err();
+        assert_eq!(failure.reason, case);
+        assert_eq!(failure.role, Some(Role::Right));
         assert!(!out.exists());
         assert_eq!(fs::read(&path).unwrap(), bytes);
     }
@@ -1168,4 +1205,89 @@ fn empty_program_and_failed_publication_preserve_prior_files() {
             .exists()
     );
     assert_eq!(fs::read(state).unwrap(), bytes);
+}
+
+#[test]
+fn io_and_model_sources_survive_the_input_boundary() {
+    use meros::{CodecError, ModelError};
+    use std::io;
+
+    let dir = temp_dir("read");
+    let input = dir.path.join("PRIVATE");
+    let out = dir.path.join("out");
+    let missing = load_state(&input).err().unwrap();
+    assert_eq!(missing.role, Some(Role::State));
+    assert_eq!(missing.reason, Reason::StateMissing);
+    assert_eq!(
+        missing
+            .source()
+            .unwrap()
+            .downcast_ref::<io::Error>()
+            .unwrap()
+            .kind(),
+        io::ErrorKind::NotFound
+    );
+
+    fs::write(&input, b"x").unwrap();
+    let truncated = merge_states(&input, &out, &out).unwrap_err();
+    assert_eq!(truncated.role, Some(Role::Left));
+    assert_eq!(truncated.reason, Reason::StateTruncated);
+    let source = truncated.source().unwrap();
+    assert!(matches!(
+        source.downcast_ref::<ModelError>(),
+        Some(ModelError::Codec(CodecError::Truncated))
+    ));
+    assert_eq!(
+        source.source().unwrap().downcast_ref::<CodecError>(),
+        Some(&CodecError::Truncated)
+    );
+    assert!(!out.exists());
+    assert_eq!(fs::read(input).unwrap(), b"x");
+}
+
+#[test]
+fn failed_reporting_retains_saved_and_unconfirmed_outcomes() {
+    use crate::diagnostic::{Cli, Report};
+    use crate::model::Published;
+    use std::{io, process::ExitCode};
+
+    let cli = Cli {
+        json: true,
+        operation: "merge",
+        query: None,
+    };
+    let mut stderr = Vec::new();
+    let saved = Report::Saved(
+        "receipt".into(),
+        Published {
+            cleanup: Some(io::Error::other("PRIVATE cleanup error")),
+        },
+    );
+    let exit = cli.finish(Ok(saved), &mut [][..], &mut stderr);
+    assert_eq!(exit, ExitCode::FAILURE);
+    let failure: serde_json::Value = serde_json::from_slice(&stderr).unwrap();
+    assert_eq!(
+        failure,
+        serde_json::json!({
+            "code":"repo_index.stdout", "stage":"stdout", "outcome":"saved",
+            "operation":"merge", "action":"check_output", "warning":"repo_index.cleanup",
+        })
+    );
+
+    stderr.clear();
+    let unknown = Reason::Publish
+        .caused_by(io::Error::other("PRIVATE"))
+        .at(Role::Out);
+    let mut stdout = Vec::new();
+    let exit = cli.finish(Err(unknown), &mut stdout, &mut stderr);
+    assert_eq!(exit, ExitCode::FAILURE);
+    assert!(stdout.is_empty());
+    let failure: serde_json::Value = serde_json::from_slice(&stderr).unwrap();
+    assert_eq!(
+        failure,
+        serde_json::json!({
+            "code":"repo_index.publish", "stage":"publish", "outcome":"unknown",
+            "role":"out", "operation":"merge", "action":"verify_output",
+        })
+    );
 }
