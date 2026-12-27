@@ -1,16 +1,18 @@
 # 版本记录
 
-## 0.3.0 开发中
+## 0.3.0
 
 - 全局 `--diagnostic-format=json` 提供单行结构化诊断。查询与合并区分输入位置、损坏类别和业务冲突，保留 I/O 与 Meros 错误链。默认差异报告省略业务键、路径与载荷。
 - 写入结果与临时文件清理、回执输出分开处理。复验通过 JSON 字段识别冲突，仍检查输入字节和输出是否生成。
-- 工作区改用同级 meros 0.5.0 源码，依赖 libmeros 0.2.0 和 meros-dag 0.2.0。开发检查与注册表打包验证独立运行。CSR v1 和 JSON v1 保持不变。
+- 使用 crates.io 的 meros 0.5.0、libmeros 0.2.0 和 meros-dag 0.2.0。在独立检出中构建和复验。CSR v1 和 JSON v1 保持不变。
+- 查询参数错误先于读档报告。更新后的回执输出失败时，诊断标明本次是否写过快照。见[错误码和恢复步骤](docs/diagnostics.md)。
+- 可在任意目录运行 `--help` 和 `--version` 查看命令与安装版本。新增[快速开始](README.md)、[命令与数据参考](docs/usage.md)、[合并与升级](docs/snapshots.md)。历史回放仅在显式指定 `--libmeros` 时额外读取 libmeros 源码。
 
 ## 0.2.4
 
 - 使用 crates.io 正式发行的 `meros 0.4.6`，锁定 `libmeros 0.1.3` 和 `meros-dag 0.1.2`。安装示例使用 0.4.6 对应的源码提交，复验从 0.4.5 升级的增量与合并结果。
 - 源码构建跟随 Rust stable 通道。产品与 `xtask` 共享一个 Cargo 工作区、一份锁文件和 Rust 2024 edition。全工作区执行检查，打包及发布预演只选择 `meros-repo-index`。
-- 保持 CSR v1、JSON v1 及原 Store 身份。用 0.1.0 至 0.2.3 的程序生成旧档，验证了[副本升级与旧版回读](README.md#升级已有索引)。
+- 保持 CSR v1、JSON v1 及原 Store 身份。用 0.1.0 至 0.2.3 的程序生成旧档，验证了[副本升级与旧版回读](docs/history.md)。
 - 修复 Git 未暂存删除和文件、目录互换时的残留记录。检查命令支持重复选择包，按所属包匹配测试、示例和库，忽略 `--` 之后的参数。旧索引可能出现可解释的 `index.checked_by` 差异。
 - 检查、更新和合并统一按业务键解析记录。推导引用失效时，更新会重建间接依赖。含 Scope、非观察实体或事实的快照只供查询，避免更新时破坏扩展内容。
 - 已有索引无变化时保留文件。更新和 JSON 导出先独占创建并同步临时文件，导出拒绝覆盖输入快照。缺失程序名的任务、损坏的快照及不兼容的角色声明会中止更新。
@@ -19,12 +21,12 @@
 ## 0.2.3
 
 - 升级到 `meros 0.4.4`，锁定 `libmeros 0.1.1`，沿用 CSR v1 和 JSON v1。
-- 在[源码仓库](README.md#本地开发与复验)新增 `cargo xtask` 开发检查和复验任务。`replay` 可用 `--bin` 指定已构建的程序，用 `--out` 保存四份 CSR 和一份 JSON。
+- 在[源码仓库](docs/development.md)新增 `cargo xtask` 开发检查和复验任务。`replay` 可用 `--bin` 指定已构建的程序，用 `--out` 保存四份 CSR 和一份 JSON。
 - [升级前的对照](https://github.com/MCB-SMART-BOY/meros/blob/bbc271bbaad9d87133750f2835d3a5167dcec700/docs/engineering/verification.md#candidates)固定 0.2.2 的产品源码，两组依赖各通过 19 项测试。用 Meros `v0.4.2` 和 `v0.4.3` 复验时，两组的五个输出文件逐字节相同。
 
 ## 0.2.2
 
-- 新增 [`merge`](README.md#合并同一工作区的两份观察)，按业务键合并同一工作区的两份快照，重新推导间接依赖。仅创建新文件，冲突时保留两份原始输入。
+- 新增 [`merge`](docs/snapshots.md#合并同一工作区的两份观察)，按业务键合并同一工作区的两份快照，重新推导间接依赖。仅创建新文件，冲突时保留两份原始输入。
 - 使用 `meros 0.4.3` 的 `Model<BoundStore>` 统一声明、注册、保存和恢复，保留 CSR v1、JSON v1 和原有的编号分配顺序。
 - 增加改变插入顺序、反向合并、重复输入、跨快照推导、冲突拒绝与完整重建的[回归测试](src/tests.rs)。
 

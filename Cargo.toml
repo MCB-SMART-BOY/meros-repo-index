@@ -23,7 +23,7 @@ readme = "README.md"
 description = "Index Rust workspace dependencies, documents, tests and verification links in a local Meros store"
 categories = ["command-line-utilities", "development-tools"]
 keywords = ["cargo", "dependencies", "index", "meros"]
-include = ["src/**", "tests/**", "Cargo.toml", "Cargo.lock", "README.md", "CHANGELOG.md", "LICENSE-*"]
+include = ["src/**", "tests/**", "docs/**", "Cargo.toml", "Cargo.lock", "README.md", "CHANGELOG.md", "LICENSE-*"]
 
 [dependencies]
 meros.workspace = true
