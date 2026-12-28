@@ -44,7 +44,9 @@ meros-repo-index query --state index.csr relations index.depends_on
 
 ## 匹配规则
 
-[扫描器](../src/scan.rs) 调用 `cargo metadata --no-deps --format-version 1`，读取工作区成员和目标。扫描文件时，在 Git 工作树中取已跟踪及未被忽略的新文件，跳过已删除的文件和根目录的 `.meros/`。根目录中有 `.git` 时，Git 列举失败会中止扫描。独立源码归档按目录遍历，跳过 `.git`、`target` 和 `.meros`。
+[扫描器](../src/scan.rs) 调用 `cargo metadata --no-deps --format-version 1`，读取工作区成员和目标。列举规范、模块和 `.agents/` 下的文件时，在 Git 工作树中取已跟踪及未被忽略的新文件，跳过已删除的文件和根目录的 `.meros/`。根目录中有 `.git` 时，Git 列举失败会中止扫描。独立源码归档按目录遍历，跳过 `.git`、`target` 和 `.meros`。
+
+Git 的忽略规则只影响上面的文件列举。比如把未跟踪的 `specs/batch.md`、`tests/trace.rs` 和 `xtask/tasks.toml` 一起忽略，规范不会进入索引，但扫描器仍直接读取任务表，也会读取 Cargo 发现的 `trace` 测试入口。因此 `checks` 仍可能列出 `verify -> target.test:trace`，而 `coverage` 里看不到 `batch`。
 
 | 关系 | 具名角色 | 记录依据 |
 | --- | --- | --- |
@@ -63,6 +65,8 @@ meros-repo-index query --state index.csr relations index.depends_on
 
 ### 检查任务
 
-`check` 取自任务表。按 `--test`、`--example` 和 `--lib` 选中对应类型的目标。可以重复使用 `-p` 或 `--package` 按名称限定包，遇到 `--` 停止解析，不展开通配符。扫描不会执行任务。
+检查名来自任务表的键，例如 `[tasks.verify]` 中的 `verify`。扫描器根据 `argv` 中的 `--test`、`--example` 和 `--lib` 选中对应类型的目标。可以重复使用 `-p` 或 `--package` 按名称限定包，遇到 `--` 停止解析，不展开通配符。
+
+匹配只看参数，不执行任务，也不验证程序实际会不会运行测试。例如 `argv = ["echo", "--test", "trace"]` 也能匹配已有的 `trace` 测试目标。
 
 想了解为何不能据此推断测试已通过，以及重建后如何识别同一条关系，见[索引的证据与边界](model.md)。

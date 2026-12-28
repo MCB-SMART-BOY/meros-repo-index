@@ -33,23 +33,26 @@ meros-repo-index --version
 在同一个 POSIX shell 中执行。下列命令新建临时目录和一个没有外部依赖的示例包。
 
 ```sh
-demo=$(mktemp -d) && cd "$demo" || exit 1
-cargo +stable init --quiet --lib --vcs none --name limits .
-mkdir specs tests xtask
-printf '# 每批最多 8 项\n' > specs/batch.md
-printf 'pub const MAX: u8 = 8;\n' > src/lib.rs
-cat > tests/trace.rs <<'EOF'
+if demo=$(mktemp -d) && cd "$demo"; then
+    cargo +stable init --quiet --lib --vcs none --name limits .
+    mkdir specs tests xtask
+    printf '# 每批最多 8 项\n' > specs/batch.md
+    printf 'pub const MAX: u8 = 8;\n' > src/lib.rs
+    cat > tests/trace.rs <<'EOF'
 // 依据 specs/batch.md
 #[test]
 fn limit() { assert_eq!(limits::MAX, 8); }
 EOF
-cat > xtask/tasks.toml <<'EOF'
+    cat > xtask/tasks.toml <<'EOF'
 [tasks.verify]
 argv = ["cargo", "test", "--test", "trace"]
 EOF
-meros-repo-index update --state index.csr
-meros-repo-index check --state index.csr
-meros-repo-index query --state index.csr coverage
+    meros-repo-index update --state index.csr
+    meros-repo-index check --state index.csr
+    meros-repo-index query --state index.csr coverage
+else
+    printf '%s\n' '无法进入临时目录。请先检查临时目录权限，暂勿继续下一步。' >&2
+fi
 ```
 
 `check` 应输出以 `ok store=` 开头的一行，最后一条显示开头的三行。`update` 保存 `index.csr`，`query` 只看这份快照。留在示例目录，[把上限改成 10 项](docs/tutorial.md)，看看为什么规范变了，测试依然可能通过。
