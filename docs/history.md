@@ -1,14 +1,14 @@
 # 0.2.4 及更早版本的复验记录
 
-[本版升级步骤](snapshots.md) · [本版复验命令](development.md)
+[升级已有快照](snapshots.md#用副本升级) · [本版复验命令](development.md#用两个真实提交复验) · [版本记录](../CHANGELOG.md)
 
 以下数据保留自 0.2.4 文档，对应当时的程序和样本。
 
 ## 如何核对增量更新
 
-[索引模型](../src/model.rs) 通过一个 `Model<BoundStore>` 声明两种载荷、快照编解码器、四种关系和依赖传递规则。新建用 `bound`，保存用 `export`，恢复用 `recover`。检查、更新和合并都通过 `collect_existing` 按每份快照自己的编号解析实体键和具名角色。更新时允许修复旧存档的重复键，选定保留的编号后再写入关系，同一事务跳过未变化的实体和事实。
+[0.2.4 的索引模型](https://github.com/MCB-SMART-BOY/meros-repo-index/blob/v0.2.4/src/model.rs) 通过一个 `Model<BoundStore>` 声明两种载荷、快照编解码器、四种关系和依赖传递规则。新建用 `bound`，保存用 `export`，恢复用 `recover`。检查、更新和合并都通过 `collect_existing` 按每份快照自己的编号解析实体键和具名角色。更新时允许修复旧存档的重复键，选定保留的编号后再写入关系，同一事务跳过未变化的实体和事实。
 
-**原样恢复保留局部编号，重建和合并后应按业务键查找。** [重建测试](../src/tests.rs) 将事实先于实体写入新 Store，原先指向实体的编号现在指向事实。重建目录后，按业务键解析的载荷、规范覆盖和工程检查查询仍然一致。
+**原样恢复保留局部编号，重建和合并后应按业务键查找。** [0.2.4 的重建测试](https://github.com/MCB-SMART-BOY/meros-repo-index/blob/v0.2.4/src/tests.rs) 将事实先于实体写入新 Store，原先指向实体的编号现在指向事实。重建目录后，按业务键解析的载荷、规范覆盖和工程检查查询仍然一致。
 
 用 0.1.0、0.2.0、0.2.1、0.2.2 和 0.2.3 分别为 Meros [v0.4.2](https://github.com/MCB-SMART-BOY/meros/tree/v0.4.2) 建档。用 0.2.4 将每份副本更新到 [v0.4.3](https://github.com/MCB-SMART-BOY/meros/tree/v0.4.3)，与全新索引按业务键核对实体、事实、角色、来源、路径和查询，结果一致。五个旧程序都能读回更新后的 CSR 并导出相同的 JSON。双向 `check` 的四条差异均来自多包检查。
 

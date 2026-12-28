@@ -6,7 +6,7 @@
 - 写入结果与临时文件清理、回执输出分开处理。复验通过 JSON 字段识别冲突，仍检查输入字节和输出是否生成。
 - 使用 crates.io 的 meros 0.5.0、libmeros 0.2.0 和 meros-dag 0.2.0。在独立检出中构建和复验。CSR v1 和 JSON v1 保持不变。
 - 查询参数错误先于读档报告。更新后的回执输出失败时，诊断标明本次是否写过快照。见[错误码和恢复步骤](docs/diagnostics.md)。
-- 可在任意目录运行 `--help` 和 `--version` 查看命令与安装版本。新增[快速开始](README.md)、[命令与数据参考](docs/usage.md)、[合并与升级](docs/snapshots.md)。历史回放仅在显式指定 `--libmeros` 时额外读取 libmeros 源码。
+- 可在任意目录运行 `--help` 和 `--version` 查看命令与安装版本。新增[快速开始](README.md)、[建档与查询](docs/usage.md)、[合并与升级](docs/snapshots.md)。历史回放仅在显式指定 `--libmeros` 时额外读取 libmeros 源码。
 
 ## 0.2.4
 

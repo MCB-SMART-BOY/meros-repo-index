@@ -1,8 +1,10 @@
 # 诊断与恢复
 
-[快速开始](../README.md) · [扫描与查询](usage.md) · [快照管理](snapshots.md)
+[任务清单缺失的处理方法](usage.md#没有任务清单时) · [命令参考](reference.md) · [错误码速查](#错误码速查)
 
 ## 先看操作结果
+
+以下命令需要一份已有的快照和对应的工作树。在[首页示例目录](../README.md#在空目录复现)运行，尚未改动时应在标准输出看到 `ok store=`。想复现正常差异，请按[改上限的教程](tutorial.md)操作。
 
 ```sh
 meros-repo-index --diagnostic-format=json check --state index.csr
@@ -27,7 +29,7 @@ meros-repo-index --diagnostic-format=json check --state index.csr
 
 ## 复现两份快照冲突
 
-在[快速开始](../README.md)的示例目录中运行。下列命令在新目录中复制示例，仅修改副本的包版本。
+在[首页示例目录](../README.md#在空目录复现)中运行。下列命令在新目录中复制示例，仅修改副本的包版本。
 
 ```sh
 trial=$(mktemp -d) || exit 1
@@ -45,9 +47,10 @@ meros-repo-index --diagnostic-format=json merge index.csr "$trial/right.csr" --o
 
 ## 复现损坏与恢复
 
-继续在示例目录中操作。只创建一个独立的单字节文件。
+在[首页示例目录](../README.md#在空目录复现)中操作，以下步骤可独立运行。只创建一个独立的单字节文件。
 
 ```sh
+trial=$(mktemp -d) || exit 1
 printf x > "$trial/cut.csr"
 meros-repo-index --diagnostic-format=json query --state "$trial/cut.csr" summary
 ```
@@ -63,16 +66,18 @@ meros-repo-index update --state "$trial/rebuilt.csr"
 meros-repo-index check --state "$trial/rebuilt.csr"
 ```
 
+最后一条检查应退出 0，输出以 `ok store=` 开头。新档来自当前工作树，不能恢复已经从源码中消失的记录。
+
 ## 错误码速查
 
 表中省略共同前缀 `repo_index.`。以 `stage` 区分扫描和合并，`role` 标记出错位置。查询名、参数数量和空值在读档前检查。带参数的 `relations` 需要先读档才能核对关系名。
 
 | `code` 后缀 | 如何处理 |
 | --- | --- |
-| `usage` | 对照[命令](usage.md)检查子命令、参数和选项位置 |
+| `usage` | 对照[命令](reference.md)检查子命令、参数和选项位置 |
 | `drift` | 复核差异，确认接受当前检出后再刷新 |
 | `repository`、`outside_repository`、`cargo_metadata`、`git_files` | 核对根目录、路径、Git 和 `cargo metadata --no-deps --format-version 1` 的结果 |
-| `task_registry`、`task_arguments` | 检查 `xtask/tasks.toml`、`[tasks]` 和每条任务的字符串数组 `argv` |
+| `task_registry`、`task_arguments` | 先[检查任务清单](usage.md#没有任务清单时)，再检查每条任务的字符串数组 `argv` |
 | `spec`、`test_source` | 检查规范及测试入口是否可读且为 UTF-8 |
 | `state_missing`、`state_read` | 检查文件名、目录和读取权限。新建索引使用 `update` |
 | `state_version`、`state_identity` | 确认读档工具支持该版本，文件来自本工具 |
@@ -82,10 +87,10 @@ meros-repo-index check --state "$trial/rebuilt.csr"
 | `relation_scan`、`invalid_relation`、`invalid_lineage` | 分别检查关系扫描、单条关系和推导依据。保留原件，验证备份 |
 | `duplicate_entity`、`duplicate_fact` | 在对应检出上用 `update` 修复副本，再检查和合并 |
 | `entity_conflict`、`fact_conflict`、`provenance_conflict` | 扫描时核对项目中的名称和路径。合并时比较两份输入的路径、事实值和来源 |
-| `unknown_schema` | 检查关系名，参考[四种关系](usage.md#匹配规则) |
+| `unknown_schema` | 检查关系名，参考[四种关系](reference.md#匹配规则) |
 | `missing_entity`、`store`、`encode` | 检查实体引用与索引，保留可复现的输入，另名重建进行对照 |
 | `output_alias`、`output_exists` | 选择新输出路径，避免覆盖输入或已有文件 |
 | `stage_output` | 确认父目录已存在、可写、有足够可用空间 |
-| `publish` | 先检查目标是否出现或变化。对 CSR 运行 `query summary` 和 `check`，对导出验证完整 JSON。合并目标还需要文件系统支持硬链接 |
+| `publish` | 先检查目标是否出现或变化。用 `query --state <文件> summary` 读取 CSR，有对应工作区时再运行 `check`，对导出验证完整 JSON。合并目标还需要文件系统支持硬链接 |
 | `stdout` | 检查管道或输出文件。若已保存，直接读取目标核对 |
 | `cleanup` | 检查临时文件，核实目标内容和临时文件归属后再清理 |

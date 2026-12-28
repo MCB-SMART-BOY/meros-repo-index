@@ -1,78 +1,73 @@
-# 扫描、查询和导出
+# 给自己的 Cargo 项目建档
 
-[快速开始](../README.md) · [合并与升级](snapshots.md) · [排错](diagnostics.md)
+[安装](../README.md#安装) · [命令与匹配规则](reference.md) · [排错](diagnostics.md)
 
-## 准备工作区
+进入你要扫描的工作区根目录。先确认 Cargo 能在这里读取 `Cargo.toml`。如果根目录已有 `xtask/tasks.toml`，直接[核对任务定义](#怎样选中一个测试)，保留原有配置。如果你只想查询别人交给你的 `.csr`，跳到[读取已有快照](#读取已有快照)。
 
-在 Cargo 工作区根目录确认有 `Cargo.toml` 和 `xtask/tasks.toml`。普通 Cargo 项目也可以使用，扫描器只要求任务清单，无需额外编写 xtask 程序。没有检查任务时，清单只需一行 `[tasks]`。
+## 没有任务清单时
 
-有任务时，每个 `[tasks.NAME]` 提供一个非空的字符串数组 `argv`，第一项是非空白的程序名。例如有 `trace` 集成测试的项目可以这样写。
+新建的 Cargo 包通常没有 `xtask/tasks.toml`。有一个名为 `xtask` 的包也不能代替这份文件。第一次使用时，可以用下面的独立练习确认行为。它只操作一个临时目录。
+
+```sh
+lab=$(mktemp -d) && cd "$lab" || exit 1
+cargo +stable new --quiet --lib --vcs none plain
+meros-repo-index --diagnostic-format=json update --repo plain --state plain.csr
+```
+
+最后一条命令预期退出 1，未生成 `plain.csr`。标准错误里能看到以下字段。
+
+```json
+{"action":"check_repository","code":"repo_index.task_registry","operation":"update","outcome":"failed","role":"repo","stage":"scan"}
+```
+
+在同一目录继续。新建的清单只写一行 `[tasks]`，表示还没有登记检查命令。
+
+```sh
+mkdir plain/xtask
+printf '[tasks]\n' > plain/xtask/tasks.toml
+meros-repo-index update --repo plain --state plain.csr
+meros-repo-index check --repo plain --state plain.csr
+meros-repo-index query --state plain.csr coverage
+```
+
+`check` 返回 0，输出以 `ok store=` 开头。新包也没有 `specs/*.md`，所以 `coverage` 显示 `(no specs)`，同样返回 0。这里的 `plain.csr` 保存在 `plain/` 外面。`--repo` 只指定待扫目录，`--state` 和 `--out` 的相对路径都从调用目录算起。
+
+回到自己的工作区根目录，**只在文件不存在时**新建 `xtask/tasks.toml`，写入 `[tasks]` 即可。已有文件也报 `task_registry` 时，检查文件能否读取、TOML 能否解析，以及 `tasks` 是否为表。若没有权限添加清单，可在源码副本里试用。
+
+## 怎样选中一个测试
+
+假设项目中有 `tests/trace.rs`，平时用 `cargo test --test trace` 检查它。可以在清单里登记这条命令。若已有同名条目，先核对现有定义，避免重复定义。
 
 ```toml
 [tasks.verify]
 argv = ["cargo", "test", "--test", "trace"]
 ```
 
-在工作区根执行以下命令。若从别处调用，给 `update` 和 `check` 增加 `--repo <工作区根目录>`。`--state` 和 `--out` 的相对路径始终相对于调用目录。
+`argv` 必须是非空字符串数组，第一项程序名不能只含空白。只写 `cargo test` 时，索引知道任务名，却无法据此指向某个测试。若想再从规范追到这个测试，需让测试入口源码提到实际对应的规范名或路径，例如 `specs/batch.md`。见[首页完整示例](../README.md#在空目录复现)。
+
+## 首次建档
+
+以下命令从自己的工作区根目录执行。每次练习都使用新目录，避免改动已有快照。
 
 ```sh
-meros-repo-index update --state index.csr
-meros-repo-index check --state index.csr
-meros-repo-index query --state index.csr summary
+review=$(mktemp -d) || exit 1
+meros-repo-index update --state "$review/index.csr"
+meros-repo-index check --state "$review/index.csr"
+meros-repo-index query --state "$review/index.csr" checks
 ```
 
-`update` 可新建快照，也可将已有快照同步到当前工作树。`check` 仅读取快照和当前工作树。切换分支后先运行 `check`，确认差异符合预期再运行 `update`。只在已经保存的快照上做查询、导出或合并时，可以离开原仓库。
+若已登记上述任务，且 Cargo 确实列出 `trace` 测试目标，会看到 `verify -> target.test:trace`。只有空任务表时，两组检查都显示 `(none)`。任务列在 `checks without targets` 下时，按[选中规则](reference.md#匹配规则)核对包名和目标名。
 
-## 选择查询
+临时目录适合试用。长期使用时，请为各工作区选用不同的持久路径，保存时另记仓库、版本和未提交的变更。已有快照在下一次 `update` 时会同步到当前检出。
 
-下面的命令可直接接着[示例](../README.md)运行。
+## 读取已有快照
+
+以下命令在存有 `index.csr` 的目录执行，例如[首页示例](../README.md#在空目录复现)所在的目录。若用了上一步的临时目录，将 `index.csr` 换成 `"$review/index.csr"`。只读查询无需原工作树。
 
 ```sh
+meros-repo-index query --state index.csr summary
 meros-repo-index query --state index.csr coverage
 meros-repo-index query --state index.csr checks
-meros-repo-index query --state index.csr entities
-meros-repo-index query --state index.csr entities package
-meros-repo-index query --state index.csr relations index.depends_on
 ```
 
-| 查询 | 如何解读 |
-| --- | --- |
-| `summary` | Store 身份、修订号、按类型统计的实体和关系，以及事实总数 |
-| `coverage` | 从规范看引用它的测试入口，再看哪些检查显式选中该测试 |
-| `checks` | 从检查命令看选中的目标，未匹配的命令单列 |
-| `entities [类型]` | 每行依次给出本档编号、类型、名称和相对路径。类型按字面精确匹配 |
-| `relations <关系名>` | 显示关系的角色、端点、来源，以及推导结果的依据 |
-
-示例只有一个包，查询 `index.depends_on` 会得到 `(no relations)`，退出码 0。类型筛选没有匹配项时返回 `(no entities)`。`coverage` 里的 `(no specs)`、`(no validating tests)` 和 `checks: (none)` 也表示未找到匹配。查询未声明的关系会退出 1，诊断码为 `repo_index.unknown_schema`。
-
-## 匹配规则
-
-[扫描器](../src/scan.rs) 通过 `cargo metadata --no-deps` 读取包和目标，再从文件中提取信息。
-
-| 关系 | 角色 | 依据 |
-| --- | --- | --- |
-| `index.contains` | `container` → `contained` | Cargo 包下的目标和 `src/` 下的 Rust 文件 |
-| `index.validates` | `test` → `spec` | Cargo 测试入口源码中提到规范名或路径。注释也能命中 |
-| `index.checked_by` | `check` → `target` | 任务参数显式选中的测试、示例或库 |
-| `index.depends_on` | `dependent` → `dependency` | 工作区成员之间的直接依赖和推导出的间接依赖，含开发依赖 |
-
-- 规范取根目录 `specs/` 直属的 `.md` 文件，名称取文件名去掉扩展名，标题取首个非空的一级标题，缺失时用名称。实体类型还包括 `package`、`module`、`target.lib`、`target.test`、`target.example` 等 Cargo 目标、`spec`、`check` 和 `.agents/` 下的 `agent_file`。
-- 命令只识别 `--test`、`--example` 和 `--lib`。可以重复使用 `-p` 或 `--package` 按名称限定包，遇到 `--` 停止解析。不会展开通配符。仅写 `cargo test` 的任务可能没有匹配目标。
-- 目标按类型和名称识别。多个包有同名同类目标但路径不同，会产生 `entity_conflict`。查看清单中的测试或示例目标名，改用可区分的名称。
-- 在 Git 工作树中取已跟踪和未被忽略的新文件，跳过已删除文件和根目录的 `.meros/`。有 `.git` 时列举失败会中止。独立源码归档按目录遍历，跳过 `.git`、`target` 和 `.meros`。
-
-## 交给其他工具
-
-```sh
-meros-repo-index export-json --state index.csr --out index.json
-```
-
-选择单独的输出文件。重复导出会替换已有的 JSON。格式为 `meros-repo-index-export-v1`，根对象含 `format`、`store_id`、`revision` 和三个数组。
-
-- `entities` 给出 `id`、`kind`、`name`、`path`。
-- `facts` 给出 `id`、`subject`、`kind`、`value`，例如包的版本、规范的标题。
-- `relations` 给出 `id`、`schema` 和 `provenance`。`bindings` 按存储顺序给出 `role`、`target_id`、`target`，`roles` 按角色汇总端点。`lineage` 记录推导规则、输入关系编号和产生时的修订号，无推导依据时为 `null`。
-
-编号只在本份快照内有效。跨快照比较时，用实体的类型与名称、事实的主体与属性，以及关系的名称与具名端点。导出只覆盖工具管理的模型，保留原始 CSR 才能恢复快照。
-
-让 Agent 排查改动时，可先让它对同一份快照运行 `query` 和 `check`，列出建议运行的测试及依据。由你确认应验证的范围、是否采纳当前变更，再执行测试与刷新。机器判断失败请读取[单行 JSON 诊断](diagnostics.md)，不要解析查询文案。
+要核对快照是否仍适用，请先找回对应工作树，再从其根目录运行 `check`。首次建档用 `update`，直接对不存在的文件运行 `check` 会得到 `repo_index.state_missing`。发现差异后先核对检出，再决定是否[更新副本](snapshots.md#用副本升级)。只需提供给脚本分析时，可[另存 JSON](export.md)。

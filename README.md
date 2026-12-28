@@ -1,33 +1,43 @@
 # meros-repo-index
 
-改了一份规范，该看哪些测试？`meros-repo-index` 把 Rust 工作区里的包依赖、规范、测试入口和检查命令存进一个本地快照。你可以离线查询快照，也可以把它与当前检出比较。
+`meros-repo-index` 是给 Rust 工作区建本地索引的命令行工具。改了规范，可以用它查哪些测试提到了这份规范、哪些检查选中了这些测试。**扫描要求工作区根目录同时有 `Cargo.toml` 和 `xtask/tasks.toml`。**
 
-扫描需要 Cargo 项目和根目录的 `xtask/tasks.toml`。工具读取源码和命令声明，**测试是否通过要看实际运行结果**。
+- 普通 Cargo 项目缺少任务清单时，首次建档会失败，JSON 诊断码是 `repo_index.task_registry`。可先[创建最小清单](docs/usage.md#没有任务清单时)，内容为 `[tasks]`。无需编写 xtask 程序，已有程序也不能代替清单。
+- 只想查外部依赖、反向依赖或比较升级前后的 Cargo 解析结果，请看 [cargo-impact-map](https://github.com/MCB-SMART-BOY/meros/blob/v0.5.0/tools/cargo-impact-map/README.md)，它不需要任务清单。
 
-## 从一份规范找到测试
+## 改了批量上限，该跑哪个测试？
 
-准备 Rust stable 和 Cargo。在 Git 工作树里扫描时还需要 Git。
+搜索 `batch.md` 能找到提到它的文件。把测试入口和任务参数一起索引后，一次 `coverage` 查询还能查到对应的检查名。下面的例子会得到这三行。
+
+```text
+spec batch — 每批最多 8 项
+  test trace
+    checks: verify
+```
+
+`trace` 是测试目标，`verify` 是清单中的检查名。**这条线索来自源码和命令声明，测试结果要另行验证。**
+
+## 安装
+
+准备 rustup、最新 stable Rust 和 Cargo。在 Git 工作树中扫描还需要 Git。确认 Cargo 的安装目录在 `PATH` 中。
 
 ```sh
 cargo +stable install meros-repo-index --version '=0.3.0' --locked
 meros-repo-index --version
-meros-repo-index --help
 ```
 
-在同一个 POSIX shell 中依次运行下列代码。示例会新建临时目录，所有操作都在其中进行。
+最后应看到 `meros-repo-index 0.3.0`。[正式发行附件](https://github.com/MCB-SMART-BOY/meros-repo-index/releases/tag/v0.3.0)提供源码和校验文件。
+
+## 在空目录复现
+
+在同一个 POSIX shell 中执行。下列命令新建临时目录和一个没有外部依赖的示例包。
 
 ```sh
 demo=$(mktemp -d) && cd "$demo" || exit 1
-mkdir -p src tests specs xtask
-cat > Cargo.toml <<'EOF'
-[workspace]
-[package]
-name = "limits"
-version = "0.1.0"
-edition = "2024"
-EOF
-printf 'pub const MAX: u8 = 8;\n' > src/lib.rs
+cargo +stable init --quiet --lib --vcs none --name limits .
+mkdir specs tests xtask
 printf '# 每批最多 8 项\n' > specs/batch.md
+printf 'pub const MAX: u8 = 8;\n' > src/lib.rs
 cat > tests/trace.rs <<'EOF'
 // 依据 specs/batch.md
 #[test]
@@ -38,47 +48,16 @@ cat > xtask/tasks.toml <<'EOF'
 argv = ["cargo", "test", "--test", "trace"]
 EOF
 meros-repo-index update --state index.csr
-meros-repo-index query --state index.csr coverage
-```
-
-最后一条命令会列出引用 `batch.md` 的测试和选中它的检查。
-
-```text
-spec batch — 每批最多 8 项
-  test trace
-    checks: verify
-```
-
-现在改一下标题，再查询一次。
-
-```sh
-printf '# 每批至多 8 项\n' > specs/batch.md
-meros-repo-index query --state index.csr coverage
-meros-repo-index --diagnostic-format=json check --state index.csr
-```
-
-`query` 仍显示旧标题。`check` 读取当前工作树，发现标题变化，退出码为 1，标准错误只有一行。
-
-```json
-{"action":"review_changes","code":"repo_index.drift","count":1,"operation":"check","outcome":"different","role":"state","stage":"compare"}
-```
-
-确认改动符合预期后再刷新。此时 `check` 返回 0，查询显示“每批至多 8 项”。最后一条命令才实际运行测试。
-
-```sh
-meros-repo-index update --state index.csr
 meros-repo-index check --state index.csr
 meros-repo-index query --state index.csr coverage
-cargo +stable test --test trace
 ```
 
-## 在自己的仓库中使用
+`check` 应输出以 `ok store=` 开头的一行，最后一条显示开头的三行。`update` 保存 `index.csr`，`query` 只看这份快照。留在示例目录，[把上限改成 10 项](docs/tutorial.md)，看看为什么规范变了，测试依然可能通过。
 
-- [扫描、查询和导出](docs/usage.md) 介绍任务清单、匹配规则、空结果和四种关系。
-- [合并与升级](docs/snapshots.md) 说明何时取并集，何时从当前工作树重建，以及如何保留原件。
-- [错误码和恢复步骤](docs/diagnostics.md) 帮助脚本区分正常差异、输入冲突、损坏和写入结果不明。
-- [源码构建与复验](docs/development.md) 提供 `cargo xtask` 命令和真实版本对照。另见[版本记录](CHANGELOG.md)和[发行附件](https://github.com/MCB-SMART-BOY/meros-repo-index/releases/tag/v0.3.0)。
+## 接下来要做什么
 
-索引使用 [Meros](https://github.com/MCB-SMART-BOY/meros) 的 CSR v1 快照。成功输出和导出的 JSON 可包含项目路径、名称和事实值，交给其他人或 Agent 前请先检查内容。
+- **用自己的项目**　[准备任务清单和建档](docs/usage.md) · [查询语法与匹配规则](docs/reference.md) · [导出 JSON](docs/export.md)
+- **维护快照**　[检查、升级与合并](docs/snapshots.md) · [错误码与恢复](docs/diagnostics.md)
+- **理解和改进工具**　[从源码引用到关系](docs/model.md) · [构建、复验和贡献](docs/development.md) · [版本记录](CHANGELOG.md)
 
 [MIT](LICENSE-MIT) OR [Apache-2.0](LICENSE-APACHE)
