@@ -35,7 +35,7 @@ cargo +stable xtask build
 ```sh
 git clone https://github.com/MCB-SMART-BOY/meros.git ../meros
 cargo +stable xtask replay --repo ../meros \
-  --before v0.4.5 --after 20e9817d89e85a62a034b450446519b811e494ad
+  --before v0.4.6 --after a129299a30b91c6927b4e4f29ac9a12bde10522f
 ```
 
 `replay` 从 Git 归档解出两个版本，不切换原仓库分支，也不会使用已有索引。它需要两个**存在同键事实冲突**的提交，这里的冲突包括包版本。
@@ -43,6 +43,8 @@ cargo +stable xtask replay --repo ../meros \
 1. 为两份源码分别建档并检查。尝试合并，核对 `repo_index.fact_conflict`、输入侧、退出码和标准输出，确认两份输入未变且没有生成输出。
 2. 将旧快照的副本更新到新版本，重复更新，确认第二次没有改写内容。
 3. 将更新后的快照与自身合并，再按两个顺序与全新快照合并。比较 CSR 和 JSON 的字节、规范与检查查询、实体类型、名称和路径。
+
+在这组 Meros 0.4.6 和 0.5.0 的源码上，实体从 258 个增至 261 个，关系从 134 条增至 136 条，事实都是 14 条，其中 4 条的值发生变化。
 
 可在命令末尾加 `--bin <文件>` 直接复验已构建的 0.3.0 程序。加 `--out <新目录>` 可保留 `before.csr`、`after.csr`、`updated.csr`、`merged.csr`、`merged.json`，父目录须存在。各次复验使用不同的输出目录。
 

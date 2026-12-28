@@ -9,7 +9,7 @@ license = "MIT OR Apache-2.0"
 repository = "https://github.com/MCB-SMART-BOY/meros-repo-index"
 
 [workspace.dependencies]
-meros = { version = "0.5.0", path = "../meros/crates/meros" }
+meros = "0.5.0"
 serde_json = "1"
 toml = "0.9"
 
